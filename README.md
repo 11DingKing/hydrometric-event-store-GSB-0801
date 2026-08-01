@@ -55,6 +55,30 @@ supersede lets exactly **one** win (`applied`); the other returns
 collected earlier but received later, e.g. `o-004`) are ordinary originals — the
 independent `collectedAt`/`receivedAt` are stored verbatim.
 
+### 1d. Rebase-retry after `STALE_CHAIN_HEAD`
+The recommended client loop for a lost correction: read `currentHead` from the
+`STALE_CHAIN_HEAD` result and resubmit the correction pointing
+`correctsObservationId` / `expectedHeadObservationId` at that
+`<winnerObservationId>`. This extends the same chain (`head -> winner -> retry`)
+instead of forking it. A correction whose `correctsObservationId` equals its own
+`observationId` is `rejected` (cycle guard), so retries can never close a loop.
+
+### 1e. Cumulative rainfall (`aggregate-0801-01`)
+`GET …/observations/rainfall/cumulative` sums rainfall over **collection time**
+using only the **valid (current-tip) version of each correction chain**:
+- a corrected reading is counted once at its latest value; superseded versions
+  never contribute (no double counting);
+- results are ordered by `collectedAt`, so a late-arriving reading (e.g. `o-004`,
+  collected 07:50Z but received 09:20Z) lands in its correct position and is
+  never skipped;
+- replaying an already-stored batch (duplicate observation ids) adds nothing to
+  the total, and paging with a previously issued cursor keeps working because
+  the keyset `seq` is append-only.
+
+Each bucket carries the contributing `observationId`, its `collectedAt`, its
+`value`, and the `runningTotal`; the response also returns `count`, `total`, and
+`unit`. Sums use `Prisma.Decimal` for exact arithmetic.
+
 ### 2. Observations are immutable; corrections form a single deterministic chain
 Every row is append-only. A correction is a **new** row whose
 `correctsObservationId` points at the exact version it supersedes, and the
@@ -104,6 +128,7 @@ OpenAPI/Swagger UI is served at **`/docs`**; the raw spec is at **`/docs-json`**
 | `GET /stations` | list stations |
 | `GET /stations/:id` | get one station |
 | `POST /stations/:stationId/observations/batch` | batch ingest (per-record results; optional `batchId` for whole-batch idempotency) |
+| `GET /stations/:stationId/observations/rainfall/cumulative?from&to` | cumulative rainfall (`aggregate-0801-01`) by collection time over valid tips |
 | `GET /stations/:stationId/observations?from&to&view&cursor&limit` | keyset time-window query |
 | `GET /stations/:stationId/observations/:observationId/current` | current valid version of a lineage |
 | `GET /stations/:stationId/observations/:observationId/history` | full version history |
@@ -232,4 +257,11 @@ curl -s -X POST $BASE/stations/station-cd-17/observations/batch \
 
 # concurrent corrections both asserting expectedHeadObservationId=o-003:
 # exactly one applies, the other returns { outcome: "STALE_CHAIN_HEAD", currentHead: "o-005" }
+
+# rebase-retry the loser against the returned winner (extends the chain, no fork):
+#   resubmit with correctsObservationId = expectedHeadObservationId = <winnerObservationId>
+
+# cumulative rainfall by collection time (valid tips only; o-004 counted at 07:50Z, o-002/o-005 excluded)
+curl -s "$BASE/stations/station-cd-17/observations/rainfall/cumulative"
+# => { aggregateId:"aggregate-0801-01", count, total, unit:"mm", buckets:[{observationId,collectedAt,value,runningTotal}, ...] }
 ```

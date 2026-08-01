@@ -59,6 +59,7 @@ describe('ObservationsService (ingest classification)', () => {
       applyCorrection: jest.fn(),
       findLatestVersionOf: jest.fn(),
       queryWindow: jest.fn(),
+      findValidByCollectedAt: jest.fn(),
       findLineage: jest.fn(),
       findBatch: jest.fn(),
       claimBatch: jest.fn(),
@@ -258,6 +259,68 @@ describe('ObservationsService (ingest classification)', () => {
     await expect(
       service.ingest('nope', { observations: [original] }),
     ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('rejects a self-referential correction (cycle guard)', async () => {
+    stations.findById.mockResolvedValue(station);
+    repo.findByObservationId.mockResolvedValue(null);
+
+    const result = await service.ingest('station-cd-17', {
+      observations: [
+        { ...original, observationId: 'o-loop', correctsObservationId: 'o-loop' },
+      ],
+    });
+
+    expect(result.rejected).toBe(1);
+    expect(result.results[0]?.outcome).toBe(IngestOutcome.REJECTED);
+    expect(repo.applyCorrection).not.toHaveBeenCalled();
+  });
+
+  describe('cumulativeRainfall (aggregate-0801-01)', () => {
+    it('sums valid tips ordered by collectedAt with a running total', async () => {
+      stations.findById.mockResolvedValue(station);
+      repo.findValidByCollectedAt.mockResolvedValue([
+        makeRow({
+          observationId: 'o-004',
+          value: new Prisma.Decimal('3.2'),
+          collectedAt: new Date('2026-08-01T07:50:00.000Z'),
+        }),
+        makeRow({
+          observationId: 'o-001',
+          value: new Prisma.Decimal('21.4'),
+          collectedAt: new Date('2026-08-01T09:00:00.000Z'),
+        }),
+      ]);
+
+      const result = await service.cumulativeRainfall(
+        'station-cd-17',
+        'aggregate-0801-01',
+        {},
+      );
+
+      expect(result.aggregateId).toBe('aggregate-0801-01');
+      expect(result.count).toBe(2);
+      expect(result.total).toBe('24.6');
+      expect(result.unit).toBe('mm');
+      // Late arrival o-004 sorts first (by collectedAt) and is not skipped.
+      expect(result.buckets[0]?.observationId).toBe('o-004');
+      expect(result.buckets[0]?.runningTotal).toBe('3.2');
+      expect(result.buckets[1]?.runningTotal).toBe('24.6');
+    });
+
+    it('only requests supersededBy-null rows (valid versions)', async () => {
+      stations.findById.mockResolvedValue(station);
+      repo.findValidByCollectedAt.mockResolvedValue([]);
+
+      await service.cumulativeRainfall('station-cd-17', 'aggregate-0801-01', {});
+
+      expect(repo.findValidByCollectedAt).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stationId: 'station-cd-17',
+          measurementType: MeasurementType.RAINFALL,
+        }),
+      );
+    });
   });
 
   describe('batch idempotency (batchId)', () => {

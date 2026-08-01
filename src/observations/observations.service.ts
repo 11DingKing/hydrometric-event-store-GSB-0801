@@ -5,7 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { createHash } from 'node:crypto';
-import { Observation, Prisma } from '@prisma/client';
+import { MeasurementType, Observation, Prisma } from '@prisma/client';
 import {
   CorrectionTargetUnavailableError,
   ObservationsRepository,
@@ -24,10 +24,16 @@ import {
   ObservationView,
   TimeWindowQueryDto,
 } from './dto/query.dto';
+import {
+  RainfallAggregateQueryDto,
+  RainfallAggregateResult,
+  RainfallBucket,
+} from './dto/rainfall-aggregate.dto';
 import { ObservationEntity, ObservationPage } from './entities/observation.entity';
 import { Cursor } from './cursor';
 
 const DEFAULT_LIMIT = 100;
+const RAINFALL_UNIT = 'mm';
 
 @Injectable()
 export class ObservationsService {
@@ -213,6 +219,17 @@ export class ObservationsService {
     targetObservationId: string,
     expectedHeadObservationId: string | null,
   ): Promise<IngestRecordResult> {
+    // Cycle guard: a correction may not reference itself, which would close a
+    // one-node correction loop. (Longer cycles are already impossible because a
+    // brand-new observationId cannot yet be anyone's predecessor.)
+    if (targetObservationId === observationId) {
+      return {
+        observationId,
+        outcome: IngestOutcome.REJECTED,
+        reason: 'a correction cannot reference itself (would form a cycle)',
+      };
+    }
+
     // Guard against dangling references: the target must exist. Out-of-order
     // arrival (correction before its target) is REJECTED so the client resends
     // once the base observation lands.
@@ -406,6 +423,54 @@ export class ObservationsService {
       );
     }
     return lineage.map((o: Observation) => ObservationEntity.fromModel(o));
+  }
+
+  /**
+   * Cumulative rainfall over COLLECTION time. Sums only the valid (current-tip)
+   * version of each correction chain, so:
+   *   - a corrected reading is counted once at its latest value;
+   *   - superseded versions never contribute (no double counting);
+   *   - late-arriving observations are ordered by collectedAt, so they land in
+   *     the correct position and are never skipped.
+   */
+  async cumulativeRainfall(
+    stationId: string,
+    aggregateId: string,
+    query: RainfallAggregateQueryDto,
+  ): Promise<RainfallAggregateResult> {
+    await this.assertStation(stationId);
+
+    const from = query.from !== undefined ? new Date(query.from) : undefined;
+    const to = query.to !== undefined ? new Date(query.to) : undefined;
+
+    const rows = await this.repository.findValidByCollectedAt({
+      stationId,
+      measurementType: MeasurementType.RAINFALL,
+      from,
+      to,
+    });
+
+    let running = new Prisma.Decimal(0);
+    const buckets: RainfallBucket[] = rows.map((row) => {
+      running = running.plus(row.value);
+      return {
+        observationId: row.observationId,
+        collectedAt: row.collectedAt,
+        value: row.value.toString(),
+        runningTotal: running.toString(),
+      };
+    });
+
+    return {
+      aggregateId,
+      stationId,
+      from: query.from ?? null,
+      to: query.to ?? null,
+      count: rows.length,
+      total: running.toString(),
+      unit: RAINFALL_UNIT,
+      buckets,
+    };
   }
 
   private async assertStation(stationId: string): Promise<void> {

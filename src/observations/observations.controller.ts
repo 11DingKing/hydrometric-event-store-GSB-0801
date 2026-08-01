@@ -16,6 +16,10 @@ import { IngestBatchDto } from './dto/ingest-batch.dto';
 import { IngestBatchResult } from './dto/ingest-result.dto';
 import { TimeWindowQueryDto } from './dto/query.dto';
 import {
+  RainfallAggregateQueryDto,
+  RainfallAggregateResult,
+} from './dto/rainfall-aggregate.dto';
+import {
   ObservationEntity,
   ObservationPage,
 } from './entities/observation.entity';
@@ -32,6 +36,16 @@ export class ObservationsController {
     @Body() dto: IngestBatchDto,
   ): Promise<IngestBatchResult> {
     return this.service.ingest(stationId, dto);
+  }
+
+  @Get('rainfall/cumulative')
+  @ApiOkResponse({ type: RainfallAggregateResult })
+  cumulativeRainfall(
+    @Param('stationId') stationId: string,
+    @Query() query: RainfallAggregateQueryDto,
+  ): Promise<RainfallAggregateResult> {
+    // aggregate-0801-01: cumulative rainfall by collection time over valid tips.
+    return this.service.cumulativeRainfall(stationId, 'aggregate-0801-01', query);
   }
 
   @Get()

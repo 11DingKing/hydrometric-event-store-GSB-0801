@@ -415,4 +415,216 @@ describe('Hydrometric event store (e2e)', () => {
     });
     expect(successors).toHaveLength(1);
   });
+
+  it('rebase-retry: a STALE_CHAIN_HEAD loser succeeds when it references the returned winner', async () => {
+    // Fresh lineage head.
+    await server()
+      .post(`/stations/${stationId}/observations/batch`)
+      .send({
+        observations: [
+          {
+            observationId: 'rb-head',
+            measurementType: 'WATER_LEVEL',
+            value: 7.0,
+            unit: 'm',
+            collectedAt: '2026-08-01T13:00:00.000Z',
+            receivedAt: '2026-08-01T13:00:00.000Z',
+          },
+        ],
+      })
+      .expect(201);
+
+    const correct = (
+      id: string,
+      value: number,
+      expectedHead: string,
+    ): Promise<request.Response> =>
+      server()
+        .post(`/stations/${stationId}/observations/batch`)
+        .send({
+          observations: [
+            {
+              observationId: id,
+              measurementType: 'WATER_LEVEL',
+              value,
+              unit: 'm',
+              correctsObservationId: expectedHead,
+              expectedHeadObservationId: expectedHead,
+              collectedAt: '2026-08-01T13:01:00.000Z',
+              receivedAt: '2026-08-01T13:01:00.000Z',
+            },
+          ],
+        });
+
+    // Round 1: two concurrent corrections both expecting rb-head.
+    const [a, b] = await Promise.all([
+      correct('rb-1', 6.9, 'rb-head'),
+      correct('rb-2', 6.8, 'rb-head'),
+    ]);
+    const loser =
+      a.body.results[0].outcome === 'STALE_CHAIN_HEAD' ? a : b;
+    const winnerObservationId =
+      loser === a
+        ? b.body.results[0].observationId ?? 'rb-1'
+        : a.body.results[0].observationId ?? 'rb-1';
+    const loserId = loser.body.results[0].observationId;
+    const returnedWinner = loser.body.results[0].currentHead;
+    expect(returnedWinner).toBe(winnerObservationId);
+
+    // Round 2: retry the loser, now referencing <winnerObservationId>.
+    const retry = await server()
+      .post(`/stations/${stationId}/observations/batch`)
+      .send({
+        observations: [
+          {
+            observationId: `${loserId}-r`,
+            measurementType: 'WATER_LEVEL',
+            value: 6.7,
+            unit: 'm',
+            correctsObservationId: returnedWinner,
+            expectedHeadObservationId: returnedWinner,
+            collectedAt: '2026-08-01T13:02:00.000Z',
+            receivedAt: '2026-08-01T13:02:00.000Z',
+          },
+        ],
+      })
+      .expect(201);
+    expect(retry.body.applied).toBe(1);
+
+    // Chain is still linear: rb-head -> winner -> loser-r, no cycle.
+    const history = await server()
+      .get(`/stations/${stationId}/observations/rb-head/history`)
+      .expect(200);
+    const ids = history.body.map(
+      (h: { observationId: string }) => h.observationId,
+    );
+    expect(ids).toEqual(['rb-head', winnerObservationId, `${loserId}-r`]);
+    // Each version corrected at most once (no fork / cycle).
+    const winnerSuccessors = await prisma.observation.findMany({
+      where: { stationId, correctsObservationId: winnerObservationId },
+    });
+    expect(winnerSuccessors).toHaveLength(1);
+  });
+
+  it('rejects a self-referential correction (no correction cycle)', async () => {
+    const res = await server()
+      .post(`/stations/${stationId}/observations/batch`)
+      .send({
+        observations: [
+          {
+            observationId: 'cycle-1',
+            measurementType: 'WATER_LEVEL',
+            value: 1.0,
+            unit: 'm',
+            correctsObservationId: 'cycle-1',
+            collectedAt: '2026-08-01T14:00:00.000Z',
+            receivedAt: '2026-08-01T14:00:00.000Z',
+          },
+        ],
+      })
+      .expect(201);
+    expect(res.body.rejected).toBe(1);
+    expect(res.body.results[0].outcome).toBe('rejected');
+    const rows = await prisma.observation.findMany({
+      where: { stationId, observationId: 'cycle-1' },
+    });
+    expect(rows).toHaveLength(0);
+  });
+
+  describe('cumulative rainfall aggregate-0801-01 (by collection time, valid tips only)', () => {
+    it('counts each rainfall lineage once at its valid value and includes late o-004', async () => {
+      const res = await server()
+        .get(`/stations/${stationId}/observations/rainfall/cumulative`)
+        .expect(200);
+
+      expect(res.body.aggregateId).toBe('aggregate-0801-01');
+      expect(res.body.unit).toBe('mm');
+
+      const ids = res.body.buckets.map(
+        (b: { observationId: string }) => b.observationId,
+      );
+      // Late arrival o-004 (collected 07:50Z) sorts before o-001 (09:00Z).
+      expect(ids).toContain('o-004');
+      expect(ids).toContain('o-001');
+      expect(ids.indexOf('o-004')).toBeLessThan(ids.indexOf('o-001'));
+
+      // Water-level rows never contribute to a rainfall aggregate.
+      expect(ids).not.toContain('o-002');
+      expect(ids).not.toContain('o-005');
+
+      // Running total is monotonic and equals the sum of bucket values.
+      const total = res.body.buckets.reduce(
+        (acc: number, b: { value: string }) => acc + Number(b.value),
+        0,
+      );
+      expect(Number(res.body.total)).toBeCloseTo(total);
+      expect(Number(res.body.buckets.at(-1).runningTotal)).toBeCloseTo(
+        Number(res.body.total),
+      );
+    });
+
+    it('does not double count when batch-20260801-002 is replayed and an old cursor keeps working', async () => {
+      // Snapshot the aggregate before the replay.
+      const before = await server()
+        .get(`/stations/${stationId}/observations/rainfall/cumulative`)
+        .expect(200);
+
+      // Capture an old cursor from a first page (view=all, small limit).
+      const firstPage = await server()
+        .get(`/stations/${stationId}/observations`)
+        .query({ view: 'all', limit: '2' })
+        .expect(200);
+      const oldCursor: string = firstPage.body.nextCursor;
+      expect(oldCursor).toBeTruthy();
+
+      // Replay batch-20260801-002 verbatim (duplicate o-001 + duplicate o-003).
+      const replay = await server()
+        .post(`/stations/${stationId}/observations/batch`)
+        .send({
+          batchId: 'batch-20260801-002',
+          observations: [
+            {
+              observationId: 'o-001',
+              measurementType: 'RAINFALL',
+              value: 21.4,
+              unit: 'mm',
+              collectedAt: '2026-08-01T09:00:00.000Z',
+              receivedAt: '2026-08-01T09:05:00.000Z',
+            },
+            {
+              observationId: 'o-003',
+              measurementType: 'WATER_LEVEL',
+              value: 4.79,
+              unit: 'm',
+              correctsObservationId: 'o-002',
+              collectedAt: '2026-08-01T09:00:30.000Z',
+              receivedAt: '2026-08-01T09:10:00.000Z',
+            },
+          ],
+        })
+        .expect(201);
+      // o-001 duplicate; o-003 already exists -> duplicate. Nothing new applied.
+      expect(replay.body.applied).toBe(0);
+
+      // Aggregate is unchanged: no double counting from the replay.
+      const after = await server()
+        .get(`/stations/${stationId}/observations/rainfall/cumulative`)
+        .expect(200);
+      expect(after.body.count).toBe(before.body.count);
+      expect(Number(after.body.total)).toBeCloseTo(Number(before.body.total));
+
+      // The old cursor still advances the same monotonic keyset without error.
+      const resumed = await server()
+        .get(`/stations/${stationId}/observations`)
+        .query({ view: 'all', limit: '2', cursor: oldCursor })
+        .expect(200);
+      const firstSeqs = new Set(
+        firstPage.body.items.map((i: { seq: string }) => i.seq),
+      );
+      for (const item of resumed.body.items as { seq: string }[]) {
+        // Resumed page never repeats a row already seen on the first page.
+        expect(firstSeqs.has(item.seq)).toBe(false);
+      }
+    });
+  });
 });

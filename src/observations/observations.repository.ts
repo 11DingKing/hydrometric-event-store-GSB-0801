@@ -183,6 +183,37 @@ export class ObservationsRepository {
     });
   }
 
+  /**
+   * Valid (current-tip) observations of a given measurement type within an
+   * optional collection-time window, ordered by collectedAt. "Valid" means the
+   * row is the current head of its correction chain (supersededBy IS NULL), so
+   * superseded versions never contribute and each lineage counts exactly once.
+   */
+  findValidByCollectedAt(input: {
+    stationId: string;
+    measurementType: MeasurementType;
+    from: Date | undefined;
+    to: Date | undefined;
+  }): Promise<Observation[]> {
+    const where: Prisma.ObservationWhereInput = {
+      stationId: input.stationId,
+      measurementType: input.measurementType,
+      supersededBy: null,
+    };
+
+    if (input.from !== undefined || input.to !== undefined) {
+      where.collectedAt = {
+        ...(input.from !== undefined ? { gte: input.from } : {}),
+        ...(input.to !== undefined ? { lte: input.to } : {}),
+      };
+    }
+
+    return this.prisma.observation.findMany({
+      where,
+      orderBy: [{ collectedAt: 'asc' }, { seq: 'asc' }],
+    });
+  }
+
   /** Full history (all versions) for a lineage reachable from observationId. */
   async findLineage(
     stationId: string,
