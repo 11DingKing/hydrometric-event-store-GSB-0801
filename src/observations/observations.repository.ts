@@ -420,6 +420,32 @@ export class ObservationsRepository {
     return row ? mapChainHead(row) : null;
   }
 
+  /**
+   * 累计聚合数据源：窗口内全部 RAINFALL 链的有效版本（链头），按 (collectedAt, seq) 升序。
+   * 只读链头投影：被更正的旧版本永远不会进入结果，重放/重复写入也不会产生额外行 → 不会重复累计。
+   */
+  async findEffectiveRainfallWindow(
+    stationId: string,
+    from: Date | null,
+    to: Date | null,
+  ): Promise<ChainHeadRecord[]> {
+    const and: Prisma.ObservationChainHeadWhereInput[] = [
+      { stationId },
+      { type: ObservationType.RAINFALL },
+    ];
+    if (from) {
+      and.push({ collectedAt: { gte: from } });
+    }
+    if (to) {
+      and.push({ collectedAt: { lt: to } });
+    }
+    const rows = await this.prisma.observationChainHead.findMany({
+      where: { AND: and },
+      orderBy: [{ collectedAt: 'asc' }, { headObservationSeq: 'asc' }],
+    });
+    return rows.map(mapChainHead);
+  }
+
   /** 某逻辑观测（链）的当前有效版本 */
   async findEffectiveByObservationId(
     stationId: string,

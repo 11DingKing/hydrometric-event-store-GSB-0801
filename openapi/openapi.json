@@ -362,6 +362,69 @@
           "observations"
         ]
       }
+    },
+    "/stations/{stationId}/aggregates/{aggregateId}": {
+      "get": {
+        "operationId": "AggregatesController_getAggregate",
+        "summary": "命名聚合查询（aggregate-0801-01：按采集时间累计雨量）",
+        "description": "累计值只使用各链有效版本（链头投影）的单语句快照：被更正版本、重复/重放批次不参与累计；迟到数据按采集时间进入累计序列，不会被跳过。",
+        "parameters": [
+          {
+            "name": "stationId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "aggregateId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "required": false,
+            "in": "query",
+            "description": "窗口下界（含），按采集时间 collectedAt",
+            "schema": {
+              "example": "2026-08-01T00:00:00.000Z",
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "required": false,
+            "in": "query",
+            "description": "窗口上界（不含）",
+            "schema": {
+              "example": "2026-08-02T00:00:00.000Z",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CumulativeRainfallResponseDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "站点不存在或 aggregateId 未注册（AGGREGATE_NOT_FOUND）"
+          }
+        },
+        "tags": [
+          "aggregates"
+        ]
+      }
     }
   },
   "info": {
@@ -806,6 +869,104 @@
         },
         "required": [
           "items"
+        ]
+      },
+      "AggregatePointDto": {
+        "type": "object",
+        "properties": {
+          "collectedAt": {
+            "type": "string",
+            "example": "2026-08-01T07:50:00.000Z"
+          },
+          "observationId": {
+            "type": "string",
+            "example": "o-004",
+            "description": "该累计点对应的有效版本（链头）"
+          },
+          "value": {
+            "type": "number",
+            "example": 3.6,
+            "description": "本点雨量（mm）"
+          },
+          "cumulative": {
+            "type": "number",
+            "example": 3.6,
+            "description": "截至本点的累计雨量（mm，按采集时间升序累加）"
+          }
+        },
+        "required": [
+          "collectedAt",
+          "observationId",
+          "value",
+          "cumulative"
+        ]
+      },
+      "CumulativeRainfallResponseDto": {
+        "type": "object",
+        "properties": {
+          "aggregateId": {
+            "type": "string",
+            "example": "aggregate-0801-01"
+          },
+          "stationId": {
+            "type": "string",
+            "example": "station-cd-17"
+          },
+          "kind": {
+            "type": "string",
+            "example": "cumulative_rainfall"
+          },
+          "unit": {
+            "type": "string",
+            "example": "mm"
+          },
+          "from": {
+            "type": "object",
+            "nullable": true
+          },
+          "to": {
+            "type": "object",
+            "nullable": true
+          },
+          "source": {
+            "type": "string",
+            "example": "effective",
+            "description": "数据来源：仅各链有效版本（链头投影）。被更正的旧版本、重复/重放写入均不参与累计"
+          },
+          "total": {
+            "type": "number",
+            "example": 25,
+            "description": "窗口内累计雨量（mm）"
+          },
+          "pointCount": {
+            "type": "number",
+            "example": 2
+          },
+          "points": {
+            "description": "按采集时间升序的累计序列",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AggregatePointDto"
+            }
+          },
+          "generatedAt": {
+            "type": "string",
+            "example": "2026-08-01T09:30:00.000Z",
+            "description": "本次计算的服务端时间（单次语句级快照）"
+          }
+        },
+        "required": [
+          "aggregateId",
+          "stationId",
+          "kind",
+          "unit",
+          "from",
+          "to",
+          "source",
+          "total",
+          "pointCount",
+          "points",
+          "generatedAt"
         ]
       }
     }

@@ -8,5 +8,6 @@ import { ObservationsService } from './observations.service';
   imports: [StationsModule],
   controllers: [ObservationsController],
   providers: [ObservationsService, ObservationsRepository],
+  exports: [ObservationsRepository],
 })
 export class ObservationsModule {}

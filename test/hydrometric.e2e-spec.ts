@@ -64,6 +64,41 @@ interface HistoryBody {
   versions: VersionBody[];
 }
 
+interface AggregatePointBody {
+  collectedAt: string;
+  observationId: string;
+  value: number;
+  cumulative: number;
+}
+
+interface AggregateBody {
+  aggregateId: string;
+  stationId: string;
+  kind: string;
+  unit: string;
+  from: string | null;
+  to: string | null;
+  source: string;
+  total: number;
+  pointCount: number;
+  points: AggregatePointBody[];
+  generatedAt: string;
+}
+
+/** 从链头沿 supersedes 走回链根：断言无校正环、版本数一致、链完整 */
+function assertLinearChain(history: HistoryBody): void {
+  const byId = new Map(history.versions.map((v) => [v.observationId, v]));
+  let cur = byId.get(history.currentObservationId);
+  const visited = new Set<string>();
+  while (cur) {
+    expect(visited.has(cur.observationId)).toBe(false); // 存在校正环时此处失败
+    visited.add(cur.observationId);
+    cur = cur.supersedesObservationId ? byId.get(cur.supersedesObservationId) : undefined;
+  }
+  expect(visited.size).toBe(history.versionCount);
+  expect(visited.size).toBe(history.versions.length);
+}
+
 const STATION = 'station-cd-17';
 
 let app: INestApplication;
@@ -104,6 +139,18 @@ async function getHistory(stationId: string, observationId: string): Promise<His
     .get(`/stations/${stationId}/observations/${observationId}/history`)
     .expect(200);
   return res.body as HistoryBody;
+}
+
+async function getAggregate(
+  stationId: string,
+  aggregateId: string,
+  params: Record<string, string>,
+): Promise<AggregateBody> {
+  const res = await server()
+    .get(`/stations/${stationId}/aggregates/${aggregateId}`)
+    .query(params)
+    .expect(200);
+  return res.body as AggregateBody;
 }
 
 function rainItem(id: string, value: number, collectedAt: string, receivedAt?: string): IngestItem {
@@ -525,8 +572,10 @@ describe('expectedHeadObservationId 乐观并发更正', () => {
 
     const winnerId = winners[0]?.observationId as string;
     const loserId = stales[0]?.observationId as string;
-    // 败者收到当前链头（=获胜版本），且记录未被写入——语义没有被按拿锁顺序偷偷改写
-    expect(stales[0]?.currentHeadObservationId).toBe(winnerId);
+    // 败者引用响应中返回的 <winnerObservationId>（currentHeadObservationId 字段）作为重试的 expectedHead，
+    // 而非任何带外知识；且败者未写入任何数据——语义没有被按拿锁顺序偷偷改写
+    const winnerObservationId = stales[0]?.currentHeadObservationId;
+    expect(winnerObservationId).toBe(winnerId);
     expect(stales[0]?.record).toBeNull();
 
     // 此刻链上只有获胜版本
@@ -535,20 +584,21 @@ describe('expectedHeadObservationId 乐观并发更正', () => {
     expect(history.versions.map((v) => v.observationId)).toEqual(['o-700', winnerId]);
     expect(history.versions[1]?.supersedesObservationId).toBe('o-700');
 
-    // 败者以当前链头为 expectedHead 重试 → 接到获胜版本之后
+    // 败者以响应返回的 winnerObservationId 为 expectedHead 重试 → 接到获胜版本之后
     const loserValue = loserId === 'o-701' ? 5.01 : 5.02;
     const retry = await ingest(STATION, [
-      corr(loserId, loserValue, winnerId, '2026-08-01T06:08:00.000Z'),
+      corr(loserId, loserValue, winnerObservationId as string, '2026-08-01T06:08:00.000Z'),
     ]);
     expect(retry.results[0]?.status).toBe('corrected');
     expect(retry.results[0]?.record?.supersedesObservationId).toBe(winnerId);
 
-    // 最终仍是一条线性链：o-700 → 获胜者 → 败者
+    // 最终仍是一条线性链：o-700 → 获胜者 → 败者；无校正环
     history = await getHistory(STATION, 'o-700');
     expect(history.versionCount).toBe(3);
     expect(history.versions.map((v) => v.observationId)).toEqual(['o-700', winnerId, loserId]);
     expect(history.versions.map((v) => v.supersedesObservationId)).toEqual([null, 'o-700', winnerId]);
     expect(history.currentObservationId).toBe(loserId);
+    assertLinearChain(history);
 
     // current / effective 视图一致指向链尾
     const effective = await server().get(`/stations/${STATION}/observations/o-700`).expect(200);
@@ -687,5 +737,177 @@ describe('batch-20260801-003：迟到雨量 + CAS 更正水位', () => {
       .send({ batchId: 'batch-20260801-003', items: [batch3Items[0]] })
       .expect(409);
     expect((conflict.body as { code: string }).code).toBe('BATCH_TOKEN_CONFLICT');
+  });
+});
+
+describe('aggregate-0801-01：按采集时间累计雨量（仅各链有效版本）', () => {
+  beforeEach(createStation);
+
+  const batch2Items: IngestItem[] = [
+    rainItem('o-001', 21.4, '2026-08-01T08:00:00.000Z', '2026-08-01T08:05:11.000Z'),
+    {
+      observationId: 'o-003',
+      type: 'water_level',
+      value: 4.79,
+      unit: 'm',
+      collectedAt: '2026-08-01T08:00:00.000Z',
+      receivedAt: '2026-08-01T08:11:40.000Z',
+      supersedesObservationId: 'o-002',
+    },
+  ];
+
+  function wlCorr(id: string, value: number, expectedHead: string, receivedAt: string): IngestItem {
+    return {
+      observationId: id,
+      type: 'water_level',
+      value,
+      unit: 'm',
+      collectedAt: '2026-08-01T08:00:00.000Z',
+      receivedAt,
+      supersedesObservationId: 'o-003',
+      expectedHeadObservationId: expectedHead,
+    };
+  }
+
+  async function seedBatches123(): Promise<void> {
+    await ingest(
+      STATION,
+      [
+        rainItem('o-001', 21.4, '2026-08-01T08:00:00.000Z', '2026-08-01T08:05:11.000Z'),
+        {
+          observationId: 'o-002',
+          type: 'water_level',
+          value: 4.82,
+          unit: 'm',
+          collectedAt: '2026-08-01T08:00:00.000Z',
+          receivedAt: '2026-08-01T08:05:12.000Z',
+        },
+      ],
+      'batch-20260801-001',
+    );
+    await ingest(STATION, batch2Items, 'batch-20260801-002');
+    await ingest(
+      STATION,
+      [
+        {
+          observationId: 'o-004',
+          type: 'rainfall',
+          value: 3.6,
+          unit: 'mm',
+          collectedAt: '2026-08-01T07:50:00.000Z', // 迟到雨量
+          receivedAt: '2026-08-01T09:20:00.000Z',
+        },
+        {
+          observationId: 'o-005',
+          type: 'water_level',
+          value: 4.76,
+          unit: 'm',
+          collectedAt: '2026-08-01T08:00:00.000Z',
+          receivedAt: '2026-08-01T09:20:05.000Z',
+          supersedesObservationId: 'o-003',
+          expectedHeadObservationId: 'o-003',
+        },
+      ],
+      'batch-20260801-003',
+    );
+  }
+
+  const WINDOW = { from: '2026-08-01T00:00:00.000Z', to: '2026-08-02T00:00:00.000Z' };
+
+  it('累计只用有效版本；重放 batch-002 与旧 cursor 不重复不漏；第二轮败者引用 winnerObservationId 重试且无环', async () => {
+    await seedBatches123();
+
+    // 初始累计：迟到的 o-004(3.6@07:50) 不被跳过，排在最前；o-001(21.4@08:00)；total=25.0
+    let agg = await getAggregate(STATION, 'aggregate-0801-01', WINDOW);
+    expect(agg.source).toBe('effective');
+    expect(agg.total).toBe(25);
+    expect(
+      agg.points.map((p) => [p.observationId, p.value, p.cumulative]),
+    ).toEqual([
+      ['o-004', 3.6, 3.6],
+      ['o-001', 21.4, 25],
+    ]);
+
+    // 旧 cursor：先取第一页（o-004, o-001），停下
+    const page1 = await getWindow(STATION, { limit: '2' });
+    expect(page1.items.map((i) => i.observationId)).toEqual(['o-004', 'o-001']);
+    const oldCursor = page1.nextCursor;
+    expect(oldCursor).not.toBeNull();
+
+    // 期间一：重复 batch-20260801-002（相同载荷 → 回放，不写任何数据）
+    const replay = await ingest(STATION, batch2Items, 'batch-20260801-002');
+    expect(replay.replay).toBe(true);
+
+    // 期间二：第二轮并发更正水位链头 o-005（o-006/o-007 均 expectedHead=o-005）
+    const [r1, r2] = await Promise.all([
+      ingest(STATION, [wlCorr('o-006', 4.74, 'o-005', '2026-08-01T09:30:00.000Z')]),
+      ingest(STATION, [wlCorr('o-007', 4.77, 'o-005', '2026-08-01T09:31:00.000Z')]),
+    ]);
+    const outcomes = [r1.results[0], r2.results[0]];
+    const winners = outcomes.filter((r) => r?.status === 'corrected');
+    const stales = outcomes.filter((r) => r?.code === 'STALE_CHAIN_HEAD');
+    expect(winners).toHaveLength(1);
+    expect(stales).toHaveLength(1);
+    // 败者引用响应中返回的 winnerObservationId 重试
+    const loserId = stales[0]?.observationId as string;
+    const loserValue = loserId === 'o-006' ? 4.74 : 4.77;
+    const winnerObservationId = stales[0]?.currentHeadObservationId as string;
+    const retry = await ingest(STATION, [
+      wlCorr(loserId, loserValue, winnerObservationId, '2026-08-01T09:32:00.000Z'),
+    ]);
+    expect(retry.results[0]?.status).toBe('corrected');
+
+    // 水位链依旧单链无环：o-002 → o-003 → o-005 → 胜者 → 败者
+    const wlHistory = await getHistory(STATION, 'o-002');
+    expect(wlHistory.versionCount).toBe(5);
+    assertLinearChain(wlHistory);
+
+    // 用旧 cursor 继续翻页：不重复、不漏（o-004 已在第一页）、水位链只出现一次且为最终链头
+    const seen = page1.items.map((i) => i.observationId);
+    let cursor = oldCursor;
+    while (cursor !== null) {
+      const page = await getWindow(STATION, { limit: '2', cursor });
+      seen.push(...page.items.map((i) => i.observationId));
+      cursor = page.nextCursor;
+    }
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(seen[0]).toBe('o-004');
+    const waterIds = wlHistory.versions.map((v) => v.observationId);
+    const waterInStream = seen.filter((id) => waterIds.includes(id));
+    expect(waterInStream).toEqual([wlHistory.currentObservationId]);
+
+    // 重放与并发更正之后，累计雨量不变（水位更正与重放不影响雨量）
+    agg = await getAggregate(STATION, 'aggregate-0801-01', WINDOW);
+    expect(agg.total).toBe(25);
+    expect(agg.points.map((p) => p.observationId)).toEqual(['o-004', 'o-001']);
+
+    // 雨量链自身被更正：o-008 把 o-004 从 3.6 更正为 4.1 → 累计只取有效版本，不重复累计旧值
+    const rainCorr = await ingest(STATION, [
+      {
+        observationId: 'o-008',
+        type: 'rainfall',
+        value: 4.1,
+        unit: 'mm',
+        collectedAt: '2026-08-01T07:50:00.000Z',
+        receivedAt: '2026-08-01T09:40:00.000Z',
+        supersedesObservationId: 'o-004',
+        expectedHeadObservationId: 'o-004',
+      },
+    ]);
+    expect(rainCorr.results[0]?.status).toBe('corrected');
+    agg = await getAggregate(STATION, 'aggregate-0801-01', WINDOW);
+    expect(
+      agg.points.map((p) => [p.observationId, p.value, p.cumulative]),
+    ).toEqual([
+      ['o-008', 4.1, 4.1],
+      ['o-001', 21.4, 25.5],
+    ]);
+    expect(agg.total).toBe(25.5);
+  });
+
+  it('未注册的 aggregateId → 404 AGGREGATE_NOT_FOUND；站点不存在 → 404', async () => {
+    const res = await server().get(`/stations/${STATION}/aggregates/nope`).expect(404);
+    expect((res.body as { code: string }).code).toBe('AGGREGATE_NOT_FOUND');
+    await server().get('/stations/ghost/aggregates/aggregate-0801-01').expect(404);
   });
 });

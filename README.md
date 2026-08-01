@@ -67,6 +67,29 @@ npm start            # 启动（先 cp .env.example .env 并 migrate）
 | GET | `/stations/:stationId/observations/:observationId` | 该观测所在链的当前有效版本 |
 | GET | `/stations/:stationId/observations/:observationId/history` | 完整校正链（含被更正旧版本） |
 | GET | `/stations/:stationId/current?type=` | 站点当前值（每类型最新有效版本） |
+| GET | `/stations/:stationId/aggregates/:aggregateId` | 命名聚合查询；已注册 `aggregate-0801-01`（按采集时间累计雨量） |
+
+## 聚合查询 aggregate-0801-01
+
+按采集时间（collectedAt）对雨量做累计，窗口 `[from, to)`。**累计值只使用各链有效版本**（链头投影的单语句快照）：
+
+- 被更正的旧版本不参与累计（链头已指向新值）——雨量链更正前后 `total` 精确切换，不重复累计；
+- 批次重放（含重复 `batch-20260801-002`）不产生新数据——累计结果逐字节不变；
+- 迟到数据（如 07:50 采集的 o-004）按 collectedAt 进入累计序列最前端——不会被跳过；
+- 响应含 `points`（逐点 `value` 与 `cumulative`）与 `total`，值按 4 位小数定点累加，无浮点误差。
+
+```bash
+curl "$B/stations/station-cd-17/aggregates/aggregate-0801-01?from=2026-08-01T00:00:00Z&to=2026-08-02T00:00:00Z"
+# → {"total":25,"points":[{"observationId":"o-004","value":3.6,"cumulative":3.6},
+#    {"observationId":"o-001","value":21.4,"cumulative":25}], "source":"effective", ...}
+```
+
+## 第二轮并发更正的客户端流程
+
+1. o-006、o-007 并发携带 `expectedHeadObservationId=o-005` 提交；
+2. 恰一个 `corrected` 推进链头，另一个得到 `STALE_CHAIN_HEAD` 且响应中 `currentHeadObservationId` 即 `<winnerObservationId>`；
+3. 败者**引用响应中返回的 winnerObservationId** 作为新的 `expectedHeadObservationId` 重试 → 接到获胜版本之后；
+4. 链保持线性无环（实机：o-002 → o-003 → o-005 → o-007 → o-006），e2e 用 `assertLinearChain` 沿 supersedes 走回链根验证无环。
 
 ## 验收脚本（README 可复现）
 
