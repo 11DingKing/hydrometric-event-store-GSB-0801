@@ -29,12 +29,31 @@ not land:
 |-------------|---------|
 | `applied`   | original or correction written |
 | `duplicate` | `(stationId, observationId)` already stored — idempotent no-op |
-| `conflict`  | a correction lost a race; its target was already superseded |
+| `conflict`  | a correction lost a race; its target was already superseded (no expected head given) |
+| `STALE_CHAIN_HEAD` | a correction carried `expectedHeadObservationId` but the lineage head had already advanced; the result includes `currentHead` so the client can rebase |
 | `rejected`  | well-formed but not applicable (e.g. dangling correction target) |
 | `error`     | unexpected per-record failure |
 
 Rationale: aborting a whole batch on lossy networks amplifies re-sends and stalls
 progress. Idempotency keys (the observation id) make replays safe.
+
+### 1b. Batch-level idempotency (`batchId`)
+A batch may carry an optional `batchId`. It is a whole-batch idempotency key
+backed by the `ingest_batches` ledger (unique `batchId` + stored payload hash):
+- **same `batchId` + identical payload** → the first stored result is replayed
+  (`replayed: true`), nothing is re-applied;
+- **same `batchId` + different payload** → `409` token conflict;
+- concurrent claims of the same `batchId` are resolved by the unique key — one
+  processes, the rest replay or conflict.
+
+### 1c. Optimistic concurrency for corrections (`expectedHeadObservationId`)
+A correction may assert the observation id it believes is the **current head** of
+the target lineage. If two requests both correct head `o-003` concurrently, the
+DB-level `UNIQUE (stationId, correctsObservationId)` plus the serializable
+supersede lets exactly **one** win (`applied`); the other returns
+`STALE_CHAIN_HEAD` with the real `currentHead`. Late arrivals (an observation
+collected earlier but received later, e.g. `o-004`) are ordinary originals — the
+independent `collectedAt`/`receivedAt` are stored verbatim.
 
 ### 2. Observations are immutable; corrections form a single deterministic chain
 Every row is append-only. A correction is a **new** row whose
@@ -84,7 +103,7 @@ OpenAPI/Swagger UI is served at **`/docs`**; the raw spec is at **`/docs-json`**
 | `POST /stations` | create a station |
 | `GET /stations` | list stations |
 | `GET /stations/:id` | get one station |
-| `POST /stations/:stationId/observations/batch` | batch ingest (per-record results) |
+| `POST /stations/:stationId/observations/batch` | batch ingest (per-record results; optional `batchId` for whole-batch idempotency) |
 | `GET /stations/:stationId/observations?from&to&view&cursor&limit` | keyset time-window query |
 | `GET /stations/:stationId/observations/:observationId/current` | current valid version of a lineage |
 | `GET /stations/:stationId/observations/:observationId/history` | full version history |
@@ -192,4 +211,25 @@ curl -s $BASE/stations/station-cd-17/observations/o-002/history
 
 # latest window query: contains o-001 and o-003, never the superseded o-002
 curl -s "$BASE/stations/station-cd-17/observations?view=latest"
+
+# batch 3 (batch-20260801-003): late-arriving o-004 + o-005 corrects head o-003 -> 4.76 m
+curl -s -X POST $BASE/stations/station-cd-17/observations/batch \
+  -H 'content-type: application/json' -d '{
+    "batchId":"batch-20260801-003",
+    "observations": [
+      {"observationId":"o-004","measurementType":"RAINFALL","value":3.2,"unit":"mm",
+       "collectedAt":"2026-08-01T07:50:00.000Z","receivedAt":"2026-08-01T09:20:00.000Z",
+       "resumeToken":"tkn-batch-3"},
+      {"observationId":"o-005","measurementType":"WATER_LEVEL","value":4.76,"unit":"m",
+       "correctsObservationId":"o-003","expectedHeadObservationId":"o-003",
+       "collectedAt":"2026-08-01T09:00:30.000Z","receivedAt":"2026-08-01T09:20:00.000Z",
+       "resumeToken":"tkn-batch-3"}
+    ]}'
+# => { applied: 2, staleChainHeads: 0, ... }
+
+# replay: same batchId + same payload -> replayed:true, nothing re-applied
+# token conflict: same batchId + different payload -> HTTP 409
+
+# concurrent corrections both asserting expectedHeadObservationId=o-003:
+# exactly one applies, the other returns { outcome: "STALE_CHAIN_HEAD", currentHead: "o-005" }
 ```

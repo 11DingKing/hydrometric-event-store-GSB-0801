@@ -250,4 +250,169 @@ describe('Hydrometric event store (e2e)', () => {
     // Every seq is unique; scan terminated cleanly.
     expect(seen.size).toBeGreaterThanOrEqual(4);
   });
+
+  describe('batch-20260801-003 scenario', () => {
+    const batchId = 'batch-20260801-003';
+    const batchBody = {
+      batchId,
+      observations: [
+        {
+          // o-004: late-arriving rainfall, collected 07:50Z but received 09:20Z.
+          observationId: 'o-004',
+          measurementType: 'RAINFALL',
+          value: 3.2,
+          unit: 'mm',
+          collectedAt: '2026-08-01T07:50:00.000Z',
+          receivedAt: '2026-08-01T09:20:00.000Z',
+          resumeToken: 'tkn-batch-3',
+        },
+        {
+          // o-005: corrects the water-level chain head o-003 (4.79) -> 4.76 m.
+          observationId: 'o-005',
+          measurementType: 'WATER_LEVEL',
+          value: 4.76,
+          unit: 'm',
+          correctsObservationId: 'o-003',
+          expectedHeadObservationId: 'o-003',
+          collectedAt: '2026-08-01T09:00:30.000Z',
+          receivedAt: '2026-08-01T09:20:00.000Z',
+          resumeToken: 'tkn-batch-3',
+        },
+      ],
+    };
+
+    it('ingests o-004 (late arrival) and o-005 (head correction o-003 -> 4.76)', async () => {
+      const res = await server()
+        .post(`/stations/${stationId}/observations/batch`)
+        .send(batchBody)
+        .expect(201);
+
+      expect(res.body.applied).toBe(2);
+      expect(res.body.staleChainHeads).toBe(0);
+      expect(res.body.replayed).toBeFalsy();
+
+      // Late arrival keeps its independent collected/received times.
+      const o004 = await server()
+        .get(`/stations/${stationId}/observations/o-004/current`)
+        .expect(200);
+      expect(o004.body.collectedAt).toBe('2026-08-01T07:50:00.000Z');
+      expect(o004.body.receivedAt).toBe('2026-08-01T09:20:00.000Z');
+
+      // Water-level chain head is now o-005 = 4.76.
+      const head = await server()
+        .get(`/stations/${stationId}/observations/o-002/current`)
+        .expect(200);
+      expect(head.body.observationId).toBe('o-005');
+      expect(Number(head.body.value)).toBeCloseTo(4.76);
+    });
+
+    it('replays the identical batchId payload instead of re-applying', async () => {
+      const res = await server()
+        .post(`/stations/${stationId}/observations/batch`)
+        .send(batchBody)
+        .expect(201);
+
+      expect(res.body.replayed).toBe(true);
+      expect(res.body.applied).toBe(2); // same numbers as the first run
+
+      // No duplicate row created for o-005.
+      const o005 = await prisma.observation.findMany({
+        where: { stationId, observationId: 'o-005' },
+      });
+      expect(o005).toHaveLength(1);
+    });
+
+    it('returns a token conflict for the same batchId with a different payload', async () => {
+      await server()
+        .post(`/stations/${stationId}/observations/batch`)
+        .send({
+          ...batchBody,
+          observations: [
+            { ...batchBody.observations[0], value: 999 },
+            batchBody.observations[1],
+          ],
+        })
+        .expect(409);
+    });
+
+    it('history of the water-level lineage remains a single linear chain', async () => {
+      const history = await server()
+        .get(`/stations/${stationId}/observations/o-002/history`)
+        .expect(200);
+      const ids = history.body.map((h: { observationId: string }) => h.observationId);
+      expect(ids).toEqual(['o-002', 'o-003', 'o-005']);
+      // default (latest) view exposes only the tip o-005, never o-002/o-003.
+      const latest = await server()
+        .get(`/stations/${stationId}/observations`)
+        .query({ view: 'latest' })
+        .expect(200);
+      const latestIds = latest.body.items.map(
+        (i: { observationId: string }) => i.observationId,
+      );
+      expect(latestIds).toContain('o-005');
+      expect(latestIds).not.toContain('o-002');
+      expect(latestIds).not.toContain('o-003');
+    });
+  });
+
+  it('two concurrent corrections with the same expectedHeadObservationId: one applies, one STALE_CHAIN_HEAD', async () => {
+    // Fresh lineage head.
+    await server()
+      .post(`/stations/${stationId}/observations/batch`)
+      .send({
+        observations: [
+          {
+            observationId: 'head-x',
+            measurementType: 'WATER_LEVEL',
+            value: 6.0,
+            unit: 'm',
+            collectedAt: '2026-08-01T12:00:00.000Z',
+            receivedAt: '2026-08-01T12:00:00.000Z',
+          },
+        ],
+      })
+      .expect(201);
+
+    const correct = (id: string, value: number): Promise<request.Response> =>
+      server()
+        .post(`/stations/${stationId}/observations/batch`)
+        .send({
+          observations: [
+            {
+              observationId: id,
+              measurementType: 'WATER_LEVEL',
+              value,
+              unit: 'm',
+              correctsObservationId: 'head-x',
+              expectedHeadObservationId: 'head-x',
+              collectedAt: '2026-08-01T12:01:00.000Z',
+              receivedAt: '2026-08-01T12:01:00.000Z',
+            },
+          ],
+        });
+
+    const [a, b] = await Promise.all([
+      correct('corr-x1', 5.9),
+      correct('corr-x2', 5.8),
+    ]);
+
+    const outcomes = [
+      a.body.results[0].outcome,
+      b.body.results[0].outcome,
+    ].sort();
+    expect(outcomes).toEqual(['STALE_CHAIN_HEAD', 'applied']);
+
+    // The loser reports the current head that won.
+    const loser = a.body.results[0].outcome === 'STALE_CHAIN_HEAD' ? a : b;
+    const winner = loser === a ? b : a;
+    expect(loser.body.results[0].currentHead).toBe(
+      winner.body.results[0].observationId ?? 'corr-x1',
+    );
+
+    // Exactly one successor of head-x -> single deterministic chain.
+    const successors = await prisma.observation.findMany({
+      where: { stationId, correctsObservationId: 'head-x' },
+    });
+    expect(successors).toHaveLength(1);
+  });
 });

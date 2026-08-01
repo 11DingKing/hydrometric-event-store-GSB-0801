@@ -1,5 +1,10 @@
 import { Injectable } from '@nestjs/common';
-import { MeasurementType, Observation, Prisma } from '@prisma/client';
+import {
+  IngestBatch,
+  MeasurementType,
+  Observation,
+  Prisma,
+} from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 
 export interface PersistObservationInput {
@@ -26,8 +31,10 @@ export interface KeysetQueryInput {
 /**
  * Prisma is a well-known error surface; codes we care about:
  *   P2002 -> unique constraint violation (idempotency or chain fork)
+ *   P2034 -> transaction serialization failure / write conflict / deadlock
  */
 export const PRISMA_UNIQUE_VIOLATION = 'P2002';
+export const PRISMA_SERIALIZATION_FAILURE = 'P2034';
 
 /**
  * Sole database gateway for observations. All correction-chain invariants are
@@ -242,6 +249,37 @@ export class ObservationsRepository {
       supersededBy: null,
       resumeToken: input.resumeToken,
     };
+  }
+
+  // ---- Batch idempotency ledger ----
+
+  findBatch(batchId: string): Promise<IngestBatch | null> {
+    return this.prisma.ingestBatch.findUnique({ where: { batchId } });
+  }
+
+  /**
+   * Attempt to claim a batchId. Returns the created placeholder row on success.
+   * A concurrent claim of the same batchId surfaces as a P2002 the caller maps
+   * to "already in-flight / stored".
+   */
+  claimBatch(
+    batchId: string,
+    stationId: string,
+    payloadHash: string,
+  ): Promise<IngestBatch> {
+    return this.prisma.ingestBatch.create({
+      data: { batchId, stationId, payloadHash, result: Prisma.JsonNull },
+    });
+  }
+
+  finalizeBatch(
+    batchId: string,
+    result: Prisma.InputJsonValue,
+  ): Promise<IngestBatch> {
+    return this.prisma.ingestBatch.update({
+      where: { batchId },
+      data: { result },
+    });
   }
 }
 

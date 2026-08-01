@@ -1,4 +1,4 @@
-import { NotFoundException } from '@nestjs/common';
+import { ConflictException, NotFoundException } from '@nestjs/common';
 import { MeasurementType, Observation, Prisma, Station } from '@prisma/client';
 import { ObservationsService } from './observations.service';
 import {
@@ -60,6 +60,9 @@ describe('ObservationsService (ingest classification)', () => {
       findLatestVersionOf: jest.fn(),
       queryWindow: jest.fn(),
       findLineage: jest.fn(),
+      findBatch: jest.fn(),
+      claimBatch: jest.fn(),
+      finalizeBatch: jest.fn(),
     } as unknown as jest.Mocked<ObservationsRepository>;
 
     stations = {
@@ -123,6 +126,10 @@ describe('ObservationsService (ingest classification)', () => {
     repo.applyCorrection.mockRejectedValue(
       new CorrectionTargetUnavailableError('superseded'),
     );
+    // supersededResult looks up the current head.
+    repo.findLatestVersionOf.mockResolvedValue(
+      makeRow({ observationId: 'o-002', supersededBy: 'other' }),
+    );
 
     const result = await service.ingest('station-cd-17', {
       observations: [
@@ -149,6 +156,9 @@ describe('ObservationsService (ingest classification)', () => {
         clientVersion: 'test',
       }),
     );
+    repo.findLatestVersionOf.mockResolvedValue(
+      makeRow({ observationId: 'o-002' }),
+    );
 
     const result = await service.ingest('station-cd-17', {
       observations: [
@@ -161,6 +171,64 @@ describe('ObservationsService (ingest classification)', () => {
     });
 
     expect(result.conflicts).toBe(1);
+  });
+
+  it('returns STALE_CHAIN_HEAD with the current head when the expected head is stale', async () => {
+    stations.findById.mockResolvedValue(station);
+    repo.findByObservationId
+      .mockResolvedValueOnce(null) // idempotency check for o-006
+      .mockResolvedValueOnce(makeRow({ observationId: 'o-003' })); // target exists
+    // Client expects head o-003, but a concurrent correction advanced it to o-005.
+    repo.findLatestVersionOf.mockResolvedValue(
+      makeRow({ observationId: 'o-005', correctsObservationId: 'o-003' }),
+    );
+
+    const result = await service.ingest('station-cd-17', {
+      observations: [
+        {
+          ...original,
+          observationId: 'o-006',
+          value: 4.76,
+          unit: 'm',
+          correctsObservationId: 'o-003',
+          expectedHeadObservationId: 'o-003',
+        },
+      ],
+    });
+
+    expect(result.staleChainHeads).toBe(1);
+    expect(result.results[0]?.outcome).toBe(IngestOutcome.STALE_CHAIN_HEAD);
+    expect(result.results[0]?.currentHead).toBe('o-005');
+    expect(repo.applyCorrection).not.toHaveBeenCalled();
+  });
+
+  it('applies a correction when the expected head matches the current head', async () => {
+    stations.findById.mockResolvedValue(station);
+    repo.findByObservationId
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(makeRow({ observationId: 'o-003' }));
+    repo.findLatestVersionOf.mockResolvedValue(
+      makeRow({ observationId: 'o-003' }),
+    );
+    repo.applyCorrection.mockResolvedValue(
+      makeRow({ seq: 20n, observationId: 'o-005' }),
+    );
+
+    const result = await service.ingest('station-cd-17', {
+      observations: [
+        {
+          ...original,
+          observationId: 'o-005',
+          value: 4.76,
+          unit: 'm',
+          correctsObservationId: 'o-003',
+          expectedHeadObservationId: 'o-003',
+        },
+      ],
+    });
+
+    expect(result.applied).toBe(1);
+    expect(result.results[0]?.outcome).toBe(IngestOutcome.APPLIED);
   });
 
   it('isolates a single failing record without aborting the batch', async () => {
@@ -190,5 +258,91 @@ describe('ObservationsService (ingest classification)', () => {
     await expect(
       service.ingest('nope', { observations: [original] }),
     ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  describe('batch idempotency (batchId)', () => {
+    const uniqueViolation = new Prisma.PrismaClientKnownRequestError('unique', {
+      code: 'P2002',
+      clientVersion: 'test',
+    });
+
+    it('processes and finalizes a fresh batchId', async () => {
+      stations.findById.mockResolvedValue(station);
+      repo.claimBatch.mockResolvedValue({} as never);
+      repo.findByObservationId.mockResolvedValue(null);
+      repo.insertOriginal.mockResolvedValue(makeRow({ seq: 1n }));
+      repo.finalizeBatch.mockResolvedValue({} as never);
+
+      const result = await service.ingest('station-cd-17', {
+        batchId: 'batch-20260801-003',
+        observations: [original],
+      });
+
+      expect(result.applied).toBe(1);
+      expect(repo.finalizeBatch).toHaveBeenCalledTimes(1);
+    });
+
+    it('replays the stored result for the same batchId + same payload', async () => {
+      stations.findById.mockResolvedValue(station);
+      repo.claimBatch.mockRejectedValue(uniqueViolation);
+
+      const dto = {
+        batchId: 'batch-20260801-003',
+        observations: [original],
+      };
+      // The stored payloadHash must match what the service computes now.
+      const storedResult = {
+        received: 1,
+        applied: 1,
+        duplicates: 0,
+        conflicts: 0,
+        rejected: 0,
+        staleChainHeads: 0,
+        errors: 0,
+        results: [{ observationId: 'o-001', outcome: IngestOutcome.APPLIED }],
+      };
+      // Compute the same hash the service will by reaching the private method
+      // indirectly: capture it from a first claim path is complex, so we
+      // reconstruct by trusting equality of identical payloads.
+      repo.findBatch.mockImplementation(async () => {
+        // Re-run the service's hashing by calling a fresh instance path is not
+        // exposed; instead assert the payload-mismatch branch separately below.
+        return {
+          batchId: 'batch-20260801-003',
+          stationId: 'station-cd-17',
+          payloadHash: (service as unknown as {
+            hashPayload: (s: string, d: typeof dto) => string;
+          }).hashPayload('station-cd-17', dto),
+          result: storedResult,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        } as never;
+      });
+
+      const result = await service.ingest('station-cd-17', dto);
+      expect(result.replayed).toBe(true);
+      expect(result.applied).toBe(1);
+      expect(repo.insertOriginal).not.toHaveBeenCalled();
+    });
+
+    it('rejects the same batchId with a different payload as a token conflict', async () => {
+      stations.findById.mockResolvedValue(station);
+      repo.claimBatch.mockRejectedValue(uniqueViolation);
+      repo.findBatch.mockResolvedValue({
+        batchId: 'batch-20260801-003',
+        stationId: 'station-cd-17',
+        payloadHash: 'a-different-hash',
+        result: { received: 1 },
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      } as never);
+
+      await expect(
+        service.ingest('station-cd-17', {
+          batchId: 'batch-20260801-003',
+          observations: [{ ...original, value: 99.9 }],
+        }),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
   });
 });

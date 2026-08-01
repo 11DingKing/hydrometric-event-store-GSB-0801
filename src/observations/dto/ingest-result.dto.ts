@@ -16,6 +16,12 @@ export enum IngestOutcome {
    * correction) or targets a station mismatch.
    */
   REJECTED = 'rejected',
+  /**
+   * A correction carried expectedHeadObservationId, but the lineage's current
+   * head had already advanced (a concurrent correction won). The response
+   * includes the current head so the client can rebase and retry.
+   */
+  STALE_CHAIN_HEAD = 'STALE_CHAIN_HEAD',
   /** Unexpected error while processing this single record. */
   ERROR = 'error',
 }
@@ -32,6 +38,14 @@ export class IngestRecordResult {
     example: '42',
   })
   seq?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Current head observation id of the target lineage. Present on ' +
+      'STALE_CHAIN_HEAD and CONFLICT so the client can rebase.',
+    example: 'o-005',
+  })
+  currentHead?: string;
 
   @ApiPropertyOptional({ description: 'Human-readable reason for non-applied outcomes.' })
   reason?: string;
@@ -54,7 +68,18 @@ export class IngestBatchResult {
   rejected!: number;
 
   @ApiProperty({ example: 0 })
+  staleChainHeads!: number;
+
+  @ApiProperty({ example: 0 })
   errors!: number;
+
+  @ApiPropertyOptional({
+    description:
+      'True when this response was replayed from a previously stored result ' +
+      'for the same batchId (idempotent re-send).',
+    example: false,
+  })
+  replayed?: boolean;
 
   @ApiProperty({ type: IngestRecordResult, isArray: true })
   results!: IngestRecordResult[];

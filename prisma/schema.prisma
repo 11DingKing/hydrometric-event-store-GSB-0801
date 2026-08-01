@@ -73,3 +73,19 @@ model Observation {
   @@index([stationId, supersededBy, collectedAt, seq])
   @@map("observations")
 }
+
+// Batch-level idempotency ledger. The client-supplied batchId is unique; a
+// re-send with the same payload hash replays the stored result, while the same
+// batchId with a different payload hash is a token conflict.
+model IngestBatch {
+  batchId     String   @id
+  stationId   String
+  payloadHash String
+  // Serialized IngestBatchResult of the first successful processing. Null while
+  // the owning request is still processing (claim placeholder).
+  result      Json?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("ingest_batches")
+}
