@@ -1,0 +1,194 @@
+import { Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { randomUUID } from 'node:crypto';
+import { PrismaService } from '../prisma/prisma.service';
+import { withRetry } from '../common/retry';
+import type { ObservationWithRelations } from './dto/observation-response.dto';
+
+export interface WriteObservationInput {
+  observationId: string;
+  collectedAt: Date;
+  receivedAt: Date;
+  value: string;
+  unit: string;
+  correctsObservationId?: string;
+}
+
+export type WriteObservationStatus = 'created' | 'corrected' | 'duplicate' | 'conflict' | 'broken_chain' | 'error';
+
+export type WriteObservationResult =
+  | { status: 'created' | 'corrected'; record: ObservationWithRelations }
+  | { status: 'duplicate' | 'conflict' | 'broken_chain' }
+  | { status: 'error'; error: string };
+
+const OBSERVATION_INCLUDE = {
+  corrects: { select: { observationId: true } },
+  successor: { select: { id: true } },
+} as const;
+
+@Injectable()
+export class ObservationsRepository {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async writeOne(stationId: string, input: WriteObservationInput): Promise<WriteObservationResult> {
+    const duplicate = await withRetry(() =>
+      this.prisma.observation.findUnique({
+        where: { observations_station_observation_key: { stationId, observationId: input.observationId } },
+        select: { id: true },
+      }),
+    );
+    if (duplicate) {
+      return { status: 'duplicate' };
+    }
+
+    let correctsId: string | null = null;
+    let rootObservationId = input.observationId;
+    let version = 1;
+
+    if (input.correctsObservationId !== undefined) {
+      const correctsObservationId = input.correctsObservationId;
+      const parent = await withRetry(() =>
+        this.prisma.observation.findUnique({
+          where: {
+            observations_station_observation_key: {
+              stationId,
+              observationId: correctsObservationId,
+            },
+          },
+          select: { id: true, rootObservationId: true, version: true },
+        }),
+      );
+      if (!parent) {
+        return { status: 'broken_chain' };
+      }
+      correctsId = parent.id;
+      rootObservationId = parent.rootObservationId;
+      version = parent.version + 1;
+    }
+
+    try {
+      const record = await withRetry(() =>
+        this.prisma.observation.create({
+          data: {
+            id: randomUUID(),
+            stationId,
+            observationId: input.observationId,
+            collectedAt: input.collectedAt,
+            receivedAt: input.receivedAt,
+            value: new Prisma.Decimal(input.value),
+            unit: input.unit,
+            correctsId,
+            rootObservationId,
+            version,
+          },
+          include: OBSERVATION_INCLUDE,
+        }),
+      );
+      return { status: correctsId !== null ? 'corrected' : 'created', record };
+    } catch (error) {
+      if (this.isUniqueViolation(error, 'corrects_id')) {
+        return { status: 'conflict' };
+      }
+      if (this.isUniqueViolation(error, 'observation_id')) {
+        return { status: 'duplicate' };
+      }
+      return { status: 'error', error: this.errorMessage(error) };
+    }
+  }
+
+  async findPage(args: {
+    stationId?: string;
+    fromCollectedAt?: Date;
+    toCollectedAt?: Date;
+    unit?: string;
+    afterSeq: bigint;
+    take: number;
+    includeHistory: boolean;
+  }): Promise<ObservationWithRelations[]> {
+    const where: Prisma.ObservationWhereInput = {
+      seq: { gt: args.afterSeq },
+    };
+    if (args.stationId !== undefined) {
+      where.stationId = args.stationId;
+    }
+    if (args.unit !== undefined) {
+      where.unit = args.unit;
+    }
+    if (args.fromCollectedAt !== undefined || args.toCollectedAt !== undefined) {
+      const range: Prisma.DateTimeFilter = {};
+      if (args.fromCollectedAt !== undefined) {
+        range.gte = args.fromCollectedAt;
+      }
+      if (args.toCollectedAt !== undefined) {
+        range.lte = args.toCollectedAt;
+      }
+      where.collectedAt = range;
+    }
+    if (!args.includeHistory) {
+      where.successor = null;
+    }
+
+    return withRetry(() =>
+      this.prisma.observation.findMany({
+        where,
+        include: OBSERVATION_INCLUDE,
+        orderBy: { seq: 'asc' },
+        take: args.take,
+      }),
+    );
+  }
+
+  async findHistory(
+    stationId: string,
+    observationId: string,
+  ): Promise<{ rootObservationId: string; versions: ObservationWithRelations[] } | null> {
+    const target = await withRetry(() =>
+      this.prisma.observation.findUnique({
+        where: { observations_station_observation_key: { stationId, observationId } },
+        select: { rootObservationId: true },
+      }),
+    );
+    if (!target) {
+      return null;
+    }
+    const versions = await withRetry(() =>
+      this.prisma.observation.findMany({
+        where: { stationId, rootObservationId: target.rootObservationId },
+        include: OBSERVATION_INCLUDE,
+        orderBy: [{ version: 'asc' }, { seq: 'asc' }],
+      }),
+    );
+    return { rootObservationId: target.rootObservationId, versions };
+  }
+
+  async findLatestHeads(stationId: string, unit?: string): Promise<ObservationWithRelations[]> {
+    return withRetry(() =>
+      this.prisma.observation.findMany({
+        where: { stationId, unit, successor: null },
+        include: OBSERVATION_INCLUDE,
+        orderBy: [{ unit: 'asc' }, { collectedAt: 'desc' }, { seq: 'desc' }],
+      }),
+    );
+  }
+
+  private isUniqueViolation(error: unknown, column: string): boolean {
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') {
+      return false;
+    }
+    const target = error.meta?.['target'];
+    if (Array.isArray(target)) {
+      return target.some((value) => typeof value === 'string' && value.includes(column));
+    }
+    if (typeof target === 'string') {
+      return target.includes(column);
+    }
+    return false;
+  }
+
+  private errorMessage(error: unknown): string {
+    if (error instanceof Error) {
+      return error.message;
+    }
+    return 'Unknown error';
+  }
+}

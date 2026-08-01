@@ -1,0 +1,45 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Station {
+  id        String   @id
+  name      String?
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  observations Observation[]
+
+  @@map("stations")
+}
+
+model Observation {
+  id                  String   @id @default(uuid())
+  seq                 BigInt   @unique @default(autoincrement()) @map("seq")
+  stationId           String   @map("station_id")
+  observationId       String   @map("observation_id")
+  collectedAt         DateTime @map("collected_at")
+  receivedAt          DateTime @map("received_at")
+  value               Decimal  @db.Decimal(14, 4)
+  unit                String
+  correctsId          String?  @unique @map("corrects_id")
+  rootObservationId   String   @map("root_observation_id")
+  version             Int      @default(1)
+  createdAt           DateTime @default(now()) @map("created_at")
+
+  station   Station      @relation(fields: [stationId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  corrects  Observation? @relation("CorrectionChain", fields: [correctsId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  successor Observation? @relation("CorrectionChain")
+
+  @@unique([stationId, observationId], name: "observations_station_observation_key")
+  @@index([stationId, collectedAt], name: "observations_station_collected_idx")
+  @@index([stationId, receivedAt], name: "observations_station_received_idx")
+  @@index([stationId, unit, seq], name: "observations_station_unit_seq_idx")
+  @@index([stationId, rootObservationId, version], name: "observations_station_root_version_idx")
+  @@map("observations")
+}
