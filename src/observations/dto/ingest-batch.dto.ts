@@ -50,18 +50,31 @@ export class IngestObservationItemDto {
 
   @ApiPropertyOptional({
     example: 'o-002',
-    description: '更正：指向被更正观测的 observationId。服务端会将本次更正线性化到该链当前链头之后',
+    description: '更正：指向被更正观测的 observationId。未携带 expectedHeadObservationId 时，服务端会将本次更正线性化到该链当前链头之后',
   })
   @IsOptional()
   @IsString()
   @Matches(OBSERVATION_ID_PATTERN)
   supersedesObservationId?: string;
+
+  @ApiPropertyOptional({
+    example: 'o-003',
+    description:
+      '乐观并发：声明客户端看到的链头。仅当写入时链头仍等于该值，更正才推进链头；' +
+      '否则该条返回 STALE_CHAIN_HEAD 并附上当前链头（需以当前链头为 expectedHead 重试）。必须与 supersedesObservationId 一起使用',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(OBSERVATION_ID_PATTERN)
+  expectedHeadObservationId?: string;
 }
 
 export class IngestBatchDto {
   @ApiPropertyOptional({
     example: 'batch-20260801-001',
-    description: '断点 token：客户端批次标识。同一 token 重投安全（按 observationId 幂等），响应中 replay=true 表示该 token 此前已登记过',
+    description:
+      '断点 token：客户端批次标识。同一 token + 相同载荷重投 → 回放首次逐条结果（replay=true）；' +
+      '同一 token + 不同载荷 → 409 BATCH_TOKEN_CONFLICT',
   })
   @IsOptional()
   @IsString()

@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { Observation, ObservationChainHead, ObservationType, Prisma } from '@prisma/client';
+import { Observation, ObservationChainHead, ObservationType, IngestBatch, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 
 export interface ObservationRecord {
@@ -23,11 +23,18 @@ export type IngestRejectCode =
   | 'OBSERVATION_ID_CONFLICT'
   | 'BROKEN_CHAIN_REFERENCE'
   | 'TYPE_MISMATCH'
-  | 'UNIT_MISMATCH';
+  | 'UNIT_MISMATCH'
+  | 'STALE_CHAIN_HEAD';
 
 export type RepoIngestOutcome =
   | { status: 'created' | 'corrected' | 'duplicate'; record: ObservationRecord }
-  | { status: 'rejected'; code: IngestRejectCode; message: string };
+  | {
+      status: 'rejected';
+      code: IngestRejectCode;
+      message: string;
+      /** 仅 STALE_CHAIN_HEAD：写入时刻的当前链头 */
+      currentHeadObservationId: string | null;
+    };
 
 export interface IngestItemInput {
   stationId: string;
@@ -38,6 +45,8 @@ export interface IngestItemInput {
   collectedAt: Date;
   receivedAt: Date;
   supersedesObservationId: string | null;
+  /** 乐观并发：非 null 时仅当链头等于该值才推进，否则 STALE_CHAIN_HEAD */
+  expectedHeadObservationId: string | null;
   batchId: string | null;
 }
 
@@ -89,6 +98,30 @@ function mapChainHead(h: ObservationChainHead): ChainHeadRecord {
   };
 }
 
+/**
+ * 已登记批次（断点 token）。
+ * results 为首次处理的逐条结果（JSON），用于同载荷重投时的回放。
+ */
+export interface StoredBatch {
+  stationId: string;
+  batchId: string;
+  itemCount: number;
+  requestHash: string;
+  results: unknown;
+  acceptedAt: string;
+}
+
+function mapBatch(b: IngestBatch): StoredBatch {
+  return {
+    stationId: b.stationId,
+    batchId: b.batchId,
+    itemCount: b.itemCount,
+    requestHash: b.requestHash,
+    results: b.results,
+    acceptedAt: b.acceptedAt.toISOString(),
+  };
+}
+
 function isUniqueViolation(err: unknown): boolean {
   return err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002';
 }
@@ -106,17 +139,39 @@ function isUniqueViolation(err: unknown): boolean {
 export class ObservationsRepository {
   constructor(private readonly prisma: PrismaService) {}
 
+  /** 查询已登记的批次断点 token */
+  async findBatch(stationId: string, batchId: string): Promise<StoredBatch | null> {
+    const batch = await this.prisma.ingestBatch.findUnique({
+      where: { stationId_batchId: { stationId, batchId } },
+    });
+    return batch ? mapBatch(batch) : null;
+  }
+
   /**
-   * 登记批次断点 token。
-   * @returns true=该 token 此前已登记（本次为重试 replay）；false=首次登记
+   * 登记批次并存储首次逐条结果。
+   * @returns true=登记成功；false=并发下已被其他请求抢先登记（调用方重读以回放/判冲突）
    */
-  async registerBatch(stationId: string, batchId: string, itemCount: number): Promise<boolean> {
+  async storeBatch(
+    stationId: string,
+    batchId: string,
+    itemCount: number,
+    requestHash: string,
+    results: unknown,
+  ): Promise<boolean> {
     try {
-      await this.prisma.ingestBatch.create({ data: { stationId, batchId, itemCount } });
-      return false;
+      await this.prisma.ingestBatch.create({
+        data: {
+          stationId,
+          batchId,
+          itemCount,
+          requestHash,
+          results: results as Prisma.InputJsonValue,
+        },
+      });
+      return true;
     } catch (err) {
       if (isUniqueViolation(err)) {
-        return true;
+        return false;
       }
       throw err;
     }
@@ -159,6 +214,7 @@ export class ObservationsRepository {
         status: 'rejected',
         code: 'OBSERVATION_ID_CONFLICT',
         message: `observation '${input.observationId}' already exists with a different payload; raw observations are immutable`,
+        currentHeadObservationId: null,
       };
     }
 
@@ -180,6 +236,7 @@ export class ObservationsRepository {
           status: 'rejected',
           code: 'BROKEN_CHAIN_REFERENCE',
           message: `supersedesObservationId '${input.supersedesObservationId}' does not exist on station '${input.stationId}'`,
+          currentHeadObservationId: null,
         };
       }
       chainRoot = target.chainRootObservationId;
@@ -187,11 +244,25 @@ export class ObservationsRepository {
       if (!head) {
         throw new Error(`chain head row missing for chain '${chainRoot}'`);
       }
+      // 乐观并发 CAS：声明了 expectedHead 就必须精确匹配当前链头，否则拒绝并回传当前链头——
+      // 绝不按拿锁的偶然顺序把请求偷偷改写到别的版本之后
+      if (
+        input.expectedHeadObservationId !== null &&
+        head.headObservationId !== input.expectedHeadObservationId
+      ) {
+        return {
+          status: 'rejected',
+          code: 'STALE_CHAIN_HEAD',
+          message: `chain '${chainRoot}' head is '${head.headObservationId}', but request expected '${input.expectedHeadObservationId}'; retry with expectedHeadObservationId='${head.headObservationId}'`,
+          currentHeadObservationId: head.headObservationId,
+        };
+      }
       if (head.type !== input.type) {
         return {
           status: 'rejected',
           code: 'TYPE_MISMATCH',
           message: `chain '${chainRoot}' has type ${head.type}, got ${input.type}`,
+          currentHeadObservationId: null,
         };
       }
       if (head.unit !== input.unit) {
@@ -199,6 +270,7 @@ export class ObservationsRepository {
           status: 'rejected',
           code: 'UNIT_MISMATCH',
           message: `chain '${chainRoot}' uses unit '${head.unit}', got '${input.unit}'`,
+          currentHeadObservationId: null,
         };
       }
       // 并发更正在此串行化：后到者指向当前链头，保证只形成一条有效链

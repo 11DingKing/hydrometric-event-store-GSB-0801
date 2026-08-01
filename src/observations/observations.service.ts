@@ -1,7 +1,14 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { ObservationType } from '@prisma/client';
 import { decodeWindowCursor, encodeWindowCursor } from '../common/cursor';
 import { StationsRepository } from '../stations/stations.repository';
+import { hashIngestItems } from './batch-hash';
 import { IngestBatchDto, IngestObservationItemDto, ObservationTypeInput } from './dto/ingest-batch.dto';
 import {
   ChainHistoryDto,
@@ -39,32 +46,80 @@ export class ObservationsService {
 
   /**
    * 批量写入：逐条独立事务（非整批原子）。
-   * 每条按 observationId 幂等，单条失败只影响该条；配合断点 token（batchId）可安全整批重试。
+   * 断点 token（batchId）语义：
+   * - 同 token + 相同载荷重投 → 回放首次逐条结果（replay=true），不重新处理；
+   * - 同 token + 不同载荷 → 409 BATCH_TOKEN_CONFLICT；
+   * - 无 token → 每次按 observationId 幂等处理。
    */
   async ingestBatch(stationId: string, dto: IngestBatchDto): Promise<IngestBatchResponseDto> {
     await this.assertStation(stationId);
 
     const batchId = dto.batchId ?? null;
-    const replay = batchId !== null ? await this.observations.registerBatch(stationId, batchId, dto.items.length) : false;
+    const requestHash = batchId !== null ? hashIngestItems(dto.items) : null;
+
+    if (batchId !== null && requestHash !== null) {
+      const existing = await this.observations.findBatch(stationId, batchId);
+      if (existing) {
+        if (existing.requestHash !== requestHash) {
+          throw new ConflictException({
+            code: 'BATCH_TOKEN_CONFLICT',
+            message: `batchId '${batchId}' was already registered on station '${stationId}' with a different payload`,
+          });
+        }
+        return this.buildResponse(
+          stationId,
+          batchId,
+          true,
+          existing.results as IngestItemResultDto[],
+        );
+      }
+    }
 
     const results: IngestItemResultDto[] = [];
     for (const item of dto.items) {
       results.push(await this.ingestItem(stationId, batchId, item));
     }
 
+    let replay = false;
+    let finalResults = results;
+    if (batchId !== null && requestHash !== null) {
+      const stored = await this.observations.storeBatch(
+        stationId,
+        batchId,
+        dto.items.length,
+        requestHash,
+        results,
+      );
+      if (!stored) {
+        // 并发同 token 请求抢先完成登记：以先存储的结果为准回放；载荷不同则冲突
+        const winner = await this.observations.findBatch(stationId, batchId);
+        if (winner && winner.requestHash !== requestHash) {
+          throw new ConflictException({
+            code: 'BATCH_TOKEN_CONFLICT',
+            message: `batchId '${batchId}' was already registered on station '${stationId}' with a different payload`,
+          });
+        }
+        if (winner) {
+          replay = true;
+          finalResults = winner.results as IngestItemResultDto[];
+        }
+      }
+    }
+
+    return this.buildResponse(stationId, batchId, replay, finalResults);
+  }
+
+  private buildResponse(
+    stationId: string,
+    batchId: string | null,
+    replay: boolean,
+    results: IngestItemResultDto[],
+  ): IngestBatchResponseDto {
     const counts = { created: 0, corrected: 0, duplicate: 0, rejected: 0 };
     for (const r of results) {
       counts[r.status] += 1;
     }
-
-    return {
-      stationId,
-      batchId,
-      replay,
-      processed: results.length,
-      counts,
-      results,
-    };
+    return { stationId, batchId, replay, processed: results.length, counts, results };
   }
 
   private async ingestItem(
@@ -79,6 +134,7 @@ export class ObservationsService {
         status: 'rejected',
         code: 'VALIDATION_FAILED',
         message: validationError,
+        currentHeadObservationId: null,
         record: null,
       };
     }
@@ -92,6 +148,7 @@ export class ObservationsService {
       collectedAt: new Date(item.collectedAt),
       receivedAt: new Date(item.receivedAt),
       supersedesObservationId: item.supersedesObservationId ?? null,
+      expectedHeadObservationId: item.expectedHeadObservationId ?? null,
       batchId,
     };
 
@@ -103,6 +160,7 @@ export class ObservationsService {
           status: 'rejected',
           code: outcome.code,
           message: outcome.message,
+          currentHeadObservationId: outcome.currentHeadObservationId,
           record: null,
         };
       }
@@ -111,6 +169,7 @@ export class ObservationsService {
         status: outcome.status,
         code: null,
         message: null,
+        currentHeadObservationId: null,
         record: outcome.record,
       };
     } catch (err) {
@@ -123,12 +182,13 @@ export class ObservationsService {
         status: 'rejected',
         code: 'INTERNAL',
         message: 'unexpected error while ingesting this item; the batch is safe to retry',
+        currentHeadObservationId: null,
         record: null,
       };
     }
   }
 
-  /** 跨字段校验：类型与单位一致性 */
+  /** 跨字段校验：类型与单位一致性；expectedHead 必须搭配 supersedes */
   private validateItem(item: IngestObservationItemDto): string | null {
     if (item.type === ObservationTypeInput.RAINFALL) {
       if (item.unit !== 'mm') {
@@ -139,6 +199,12 @@ export class ObservationsService {
       }
     } else if (item.unit !== 'm') {
       return `water_level observations must use unit 'm', got '${item.unit}'`;
+    }
+    if (
+      item.expectedHeadObservationId !== undefined &&
+      item.supersedesObservationId === undefined
+    ) {
+      return 'expectedHeadObservationId requires supersedesObservationId (it is only meaningful for corrections)';
     }
     return null;
   }

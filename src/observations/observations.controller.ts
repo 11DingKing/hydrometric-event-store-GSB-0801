@@ -21,11 +21,13 @@ export class ObservationsController {
   @ApiOperation({
     summary: '批量写入观测（补传）',
     description:
-      '逐条独立事务（非整批原子）：每条按 observationId 幂等去重；更正被线性化到校正链链头；' +
-      '断链引用、载荷冲突等仅使该条 rejected，不影响批次其他条目。batchId 为断点 token，整批重投安全。',
+      '逐条独立事务（非整批原子）：每条按 observationId 幂等去重；断链引用、载荷冲突等仅使该条 rejected。' +
+      '更正可携带 expectedHeadObservationId 做乐观并发：链头已推进时该条返回 STALE_CHAIN_HEAD 及当前链头。' +
+      'batchId 为断点 token：同载荷重投回放首次结果，异载荷返回 409 BATCH_TOKEN_CONFLICT。',
   })
   @ApiResponse({ status: 200, type: IngestBatchResponseDto })
   @ApiResponse({ status: 404, description: '站点不存在' })
+  @ApiResponse({ status: 409, description: 'BATCH_TOKEN_CONFLICT：同一 batchId 携带不同载荷' })
   ingest(
     @Param('stationId') stationId: string,
     @Body() dto: IngestBatchDto,

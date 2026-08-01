@@ -6,19 +6,20 @@
 
 | 问题 | 本服务的答案 |
 | --- | --- |
-| 整批原子 or 逐条结果 | **逐条独立事务，非整批原子**。批次中每条记录各自提交，响应按条返回 `created / corrected / duplicate / rejected`。中途失败（客户端断连、单条错误）只影响未提交的那一条，已提交条目不回滚。配合幂等键与断点 token，整批重投是安全的收敛操作。 |
+| 整批原子 or 逐条结果 | **逐条独立事务，非整批原子**。批次中每条记录各自提交，响应按条返回 `created / corrected / duplicate / rejected`。中途失败（客户端断连、单条错误）只影响未提交的那一条，已提交条目不回滚。 |
 | 幂等去重 | `(stationId, observationId)` 唯一。相同载荷重投 → `duplicate`（不产生新数据）；同 ID 不同载荷 → `rejected: OBSERVATION_ID_CONFLICT`（**原始观测不可覆盖**）。 |
-| 更正链 | 更正记录通过 `supersedesObservationId` 指向被更正观测，写入时被**线性化**到该链当前链头之后，形成单根、不分叉的校正链。查询默认只返回链头（最新有效版本），`/history` 展开完整链。 |
-| 并发更正同一观测 | 写入事务内对链头行 `SELECT ... FOR UPDATE` 串行化，叠加 `(stationId, supersedesObservationId)` 唯一索引兜底 + 冲突重试：两个并发更正只会形成**一条确定的有效链**（后到者挂在先提交者之后），e2e 已验证。 |
-| 断链引用 | `supersedesObservationId` 指向不存在的观测 → 该条 `rejected: BROKEN_CHAIN_REFERENCE`，不影响批次其余条目；乱序批次整体重投后可收敛（e2e 已验证）。 |
-| 断点 token | 两处：① 写入侧 `batchId`——客户端批次标识，服务端登记 `(stationId, batchId)`，重投时响应 `replay=true`，按条幂等收敛；② 查询侧 `nextCursor`——时间窗分页的 keyset 游标。 |
-| 持续写入下的读取一致性 | 时间窗分页使用 `(collectedAt, seq)` keyset（非 offset），翻页过程中有写入也**不漏项、不重复**；每次查询为单条 SELECT（语句级快照），链头投影与原始写入同事务更新，**不会读到新旧版本混合**的状态。 |
+| 更正链 | 更正记录通过 `supersedesObservationId` 指向被更正观测，默认线性化到该链当前链头之后，形成单根、不分叉的校正链。查询默认只返回链头（最新有效版本），`/history` 展开完整链。 |
+| 乐观并发更正（CAS） | 更正可携带 `expectedHeadObservationId` 声明客户端看到的链头：写入时链头仍等于该值才推进；否则该条返回 `rejected: STALE_CHAIN_HEAD` 并附上 `currentHeadObservationId`（当前链头）。**绝不按拿锁的偶然顺序偷偷改写请求语义**——败者未写入任何数据，以当前链头为 expectedHead 重试后才能接到获胜版本之后。e2e 与实机并发验证均通过：o-901/o-902 并发同 expectedHead → 恰一个 `corrected`，另一个 `STALE_CHAIN_HEAD` + 当前链头，重试后形成 o-900 → o-902 → o-901 单链。 |
+| 并发更正同一观测（无 expectedHead） | 写入事务内对链头行 `SELECT ... FOR UPDATE` 串行化，叠加 `(stationId, supersedesObservationId)` 唯一索引兜底 + 冲突重试：只会形成**一条确定的有效链**（后到者挂在先提交者之后）。需要强一致客户端协调时请改用上面的 CAS 模式。 |
+| 断链引用 | `supersedesObservationId` 指向不存在的观测 → 该条 `rejected: BROKEN_CHAIN_REFERENCE`，不影响批次其余条目；换新 batchId 重投后可收敛（e2e 已验证）。 |
+| 断点 token（batchId） | 服务端登记 `(stationId, batchId)` 及**载荷哈希 + 首次逐条结果**。同 token + 相同载荷重投 → 原样回放首次逐条结果（`replay=true`，不重新处理）；同 token + **不同载荷** → `409 BATCH_TOKEN_CONFLICT`；并发同 token 请求以先完成登记者的结果为准回放。 |
+| 持续写入下的读取一致性 | 时间窗分页使用 `(collectedAt, seq)` keyset（非 offset），翻页过程中有写入（含迟到数据落在窗口前部）也**不漏项、不重复**；每次查询为单条 SELECT（语句级快照），链头投影与原始写入同事务更新，**不会读到新旧版本混合**的状态。 |
 
 ## 数据模型（`prisma/schema.prisma`）
 
 - `observations`（原始观测，只追加）：站点 ID `station_id`、观测 ID `observation_id`、链根 `chain_root_observation_id`、类型 `type`（RAINFALL/WATER_LEVEL）、值 `value`、单位 `unit`、采集时间 `collected_at`、接收时间 `received_at`（彼此独立）、`supersedes_observation_id`、批次 token `batch_id`、服务端单调序号 `seq`。
 - `observation_chain_heads`（每链“当前有效版本”投影，派生数据，与原始写入同事务维护）。
-- `ingest_batches`（断点 token 登记）、`stations`（站点）。
+- `ingest_batches`（断点 token 登记：`request_hash` 载荷 sha256 + `results` 首次逐条结果，用于同载荷回放 / 异载荷 409 判定）、`stations`（站点）。
 
 ## 原生安装与启动
 
@@ -99,6 +100,20 @@ curl $B/stations/station-cd-17/observations/o-002            # 当前有效版�
 curl $B/stations/station-cd-17/observations/o-002/history    # 完整链 o-002 → o-003
 curl "$B/stations/station-cd-17/observations?view=all"       # 3 条原始记录
 curl $B/stations/station-cd-17/current                       # 雨量 21.4mm / 水位 4.79m
+
+# 第三批 batch-20260801-003：o-004 迟到雨量（07:50 采集 / 09:20 接收）；
+# o-005 以 expectedHeadObservationId=o-003 做 CAS，把水位从 4.79m 更正为 4.76m
+curl -X POST $B/stations/station-cd-17/ingest -H 'content-type: application/json' -d '{
+  "batchId":"batch-20260801-003",
+  "items":[
+    {"observationId":"o-004","type":"rainfall","value":3.6,"unit":"mm",
+     "collectedAt":"2026-08-01T07:50:00.000Z","receivedAt":"2026-08-01T09:20:00.000Z"},
+    {"observationId":"o-005","type":"water_level","value":4.76,"unit":"m",
+     "collectedAt":"2026-08-01T08:00:00.000Z","receivedAt":"2026-08-01T09:20:05.000Z",
+     "supersedesObservationId":"o-003","expectedHeadObservationId":"o-003"}]}'
+# → o-004: created；o-005: corrected（supersedes=o-003）。链变为 o-002 → o-003 → o-005
+# 相同载荷重投 → replay=true 原样回放；异载荷同 token → 409 BATCH_TOKEN_CONFLICT
+# 并发以 expectedHeadObservationId=o-003 再提一条更正 → STALE_CHAIN_HEAD + currentHeadObservationId=o-005
 ```
 
 ## 写入条目状态码
@@ -108,11 +123,13 @@ curl $B/stations/station-cd-17/current                       # 雨量 21.4mm / �
 | `created` | 新观测（新链根） |
 | `corrected` | 更正已入链；`record.supersedesObservationId` 为线性化后的实际前驱 |
 | `duplicate` | 幂等重放（载荷逐字段一致且属同一链），未产生新数据 |
-| `rejected: VALIDATION_FAILED` | 类型/单位不一致（rainfall↔mm、water_level↔m）或负雨量 |
+| `rejected: VALIDATION_FAILED` | 类型/单位不一致（rainfall↔mm、water_level↔m）、负雨量，或 expectedHead 未搭配 supersedes |
 | `rejected: BROKEN_CHAIN_REFERENCE` | 断链引用：被更正观测不存在 |
 | `rejected: OBSERVATION_ID_CONFLICT` | 同 ID 不同载荷（原始观测不可覆盖） |
 | `rejected: TYPE_MISMATCH / UNIT_MISMATCH` | 更正与链的类型/单位不一致 |
+| `rejected: STALE_CHAIN_HEAD` | 乐观并发失败：链头已不等于 `expectedHeadObservationId`；响应附 `currentHeadObservationId`，以其为 expectedHead 重试即可接到当前链头之后 |
 | `rejected: INTERNAL` | 单条意外错误（如连接中断），批次其余条目继续，可安全重试 |
+| HTTP 409 `BATCH_TOKEN_CONFLICT` | 同一 batchId 携带与首次登记不同的载荷（整批拒绝，未处理任何条目） |
 
 ## 目录结构
 

@@ -70,13 +70,16 @@ model ObservationChainHead {
   @@map("observation_chain_heads")
 }
 
-// 批次断点 token 登记：同一 (stationId, batchId) 只登记一次，重试安全
+// 批次断点 token 登记：同一 (stationId, batchId) 只登记一次。
+// 同载荷重投 → 回放存储的逐条结果；异载荷 → token 冲突（409）。
 model IngestBatch {
-  stationId  String   @map("station_id")
-  batchId    String   @map("batch_id")
-  itemCount  Int      @map("item_count")
-  acceptedAt DateTime @default(now()) @map("accepted_at") @db.Timestamptz(3)
-  station    Station  @relation(fields: [stationId], references: [id], onDelete: Restrict)
+  stationId   String   @map("station_id")
+  batchId     String   @map("batch_id")
+  itemCount   Int      @map("item_count")
+  requestHash String   @map("request_hash") // 批次载荷的 sha256（规范化后）
+  results     Json // 首次处理的逐条结果（回放用）
+  acceptedAt  DateTime @default(now()) @map("accepted_at") @db.Timestamptz(3)
+  station     Station  @relation(fields: [stationId], references: [id], onDelete: Restrict)
 
   @@id([stationId, batchId])
   @@map("ingest_batches")

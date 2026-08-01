@@ -18,6 +18,7 @@ interface IngestItem {
   collectedAt: string;
   receivedAt: string;
   supersedesObservationId?: string;
+  expectedHeadObservationId?: string;
 }
 
 interface VersionBody {
@@ -36,6 +37,7 @@ interface IngestItemResultBody {
   status: 'created' | 'corrected' | 'duplicate' | 'rejected';
   code: string | null;
   message: string | null;
+  currentHeadObservationId: string | null;
   record: VersionBody | null;
 }
 
@@ -176,22 +178,19 @@ describe('验收场景：station-cd-17 两批写入', () => {
     expect(batch1.counts).toEqual({ created: 2, corrected: 0, duplicate: 0, rejected: 0 });
 
     // 第二批：重复 o-001；o-003 更正 o-002 → 4.79m；断点 token；彼此独立的采集/接收时间
-    const batch2 = await ingest(
-      STATION,
-      [
-        rainItem('o-001', 21.4, '2026-08-01T08:00:00.000Z', '2026-08-01T08:05:11.000Z'),
-        {
-          observationId: 'o-003',
-          type: 'water_level',
-          value: 4.79,
-          unit: 'm',
-          collectedAt: '2026-08-01T08:00:00.000Z',
-          receivedAt: '2026-08-01T08:11:40.000Z',
-          supersedesObservationId: 'o-002',
-        },
-      ],
-      'batch-20260801-002',
-    );
+    const batch2Items: IngestItem[] = [
+      rainItem('o-001', 21.4, '2026-08-01T08:00:00.000Z', '2026-08-01T08:05:11.000Z'),
+      {
+        observationId: 'o-003',
+        type: 'water_level',
+        value: 4.79,
+        unit: 'm',
+        collectedAt: '2026-08-01T08:00:00.000Z',
+        receivedAt: '2026-08-01T08:11:40.000Z',
+        supersedesObservationId: 'o-002',
+      },
+    ];
+    const batch2 = await ingest(STATION, batch2Items, 'batch-20260801-002');
     expect(batch2.batchId).toBe('batch-20260801-002');
     expect(batch2.replay).toBe(false);
     const [dup, corr] = batch2.results;
@@ -199,14 +198,20 @@ describe('验收场景：station-cd-17 两批写入', () => {
     expect(corr?.status).toBe('corrected');
     expect(corr?.record?.supersedesObservationId).toBe('o-002');
 
-    // 断点 token 重投：replay=true，结果依旧幂等
-    const replay = await ingest(
-      STATION,
-      [rainItem('o-001', 21.4, '2026-08-01T08:00:00.000Z', '2026-08-01T08:05:11.000Z')],
-      'batch-20260801-002',
-    );
+    // 断点 token + 相同载荷重投：回放首次逐条结果（duplicate 保持 duplicate，不重新处理）
+    const replay = await ingest(STATION, batch2Items, 'batch-20260801-002');
     expect(replay.replay).toBe(true);
-    expect(replay.results[0]?.status).toBe('duplicate');
+    expect(replay.results).toEqual(batch2.results);
+
+    // 断点 token + 不同载荷：409 BATCH_TOKEN_CONFLICT
+    const conflict = await server()
+      .post(`/stations/${STATION}/ingest`)
+      .send({
+        batchId: 'batch-20260801-002',
+        items: [rainItem('o-001', 21.4, '2026-08-01T08:00:00.000Z', '2026-08-01T08:05:11.000Z')],
+      })
+      .expect(409);
+    expect((conflict.body as { code: string }).code).toBe('BATCH_TOKEN_CONFLICT');
 
     // 默认查询返回最新有效版本：o-002 链当前为 o-003=4.79m
     const effective = await server().get(`/stations/${STATION}/observations/o-002`).expect(200);
@@ -266,7 +271,7 @@ describe('批量写入语义', () => {
     expect(win.items.map((i) => i.observationId).sort()).toEqual(['o-101', 'o-103']);
   });
 
-  it('乱序批次：更正先于被更正者到达 → 该条拒绝；整批重投后收敛', async () => {
+  it('乱序批次：更正先于被更正者到达 → 该条拒绝；同 token 重投回放，换新 token 重投收敛', async () => {
     const items: IngestItem[] = [
       {
         observationId: 'o-201',
@@ -291,9 +296,14 @@ describe('批量写入语义', () => {
     expect(first.results[0]?.code).toBe('BROKEN_CHAIN_REFERENCE');
     expect(first.results[1]?.status).toBe('created');
 
-    // 整批重投（同一断点 token）：o-200 幂等，o-201 现在入链成功
-    const second = await ingest(STATION, items, 'batch-oo');
-    expect(second.replay).toBe(true);
+    // 相同 token + 相同载荷重投 → 回放首次结果（不重新处理）
+    const replay = await ingest(STATION, items, 'batch-oo');
+    expect(replay.replay).toBe(true);
+    expect(replay.results).toEqual(first.results);
+
+    // 换新 token 重投 → 重新处理：o-200 幂等，o-201 现在入链成功（收敛）
+    const second = await ingest(STATION, items, 'batch-oo-retry');
+    expect(second.replay).toBe(false);
     expect(second.results[0]?.status).toBe('corrected');
     expect(second.results[1]?.status).toBe('duplicate');
 
@@ -471,5 +481,211 @@ describe('时间窗分页一致性（持续写入下不漏项、不重复、不�
       .get(`/stations/${STATION}/observations`)
       .query({ cursor: 'garbage' })
       .expect(400);
+  });
+});
+
+describe('expectedHeadObservationId 乐观并发更正', () => {
+  beforeEach(createStation);
+
+  const wlBase: IngestItem = {
+    observationId: 'o-700',
+    type: 'water_level',
+    value: 4.8,
+    unit: 'm',
+    collectedAt: '2026-08-01T06:00:00.000Z',
+    receivedAt: '2026-08-01T06:05:00.000Z',
+  };
+
+  function corr(id: string, value: number, expectedHead: string, receivedAt: string): IngestItem {
+    return {
+      observationId: id,
+      type: 'water_level',
+      value,
+      unit: 'm',
+      collectedAt: '2026-08-01T06:00:00.000Z',
+      receivedAt,
+      supersedesObservationId: 'o-700',
+      expectedHeadObservationId: expectedHead,
+    };
+  }
+
+  it('并发携带同一 expectedHead：只有一个推进链头，另一个 STALE_CHAIN_HEAD 拿到当前链头，重试接到获胜版本之后', async () => {
+    await ingest(STATION, [wlBase]);
+
+    const [r1, r2] = await Promise.all([
+      ingest(STATION, [corr('o-701', 5.01, 'o-700', '2026-08-01T06:06:00.000Z')]),
+      ingest(STATION, [corr('o-702', 5.02, 'o-700', '2026-08-01T06:07:00.000Z')]),
+    ]);
+
+    const outcomes = [r1.results[0], r2.results[0]];
+    const winners = outcomes.filter((r) => r?.status === 'corrected');
+    const stales = outcomes.filter((r) => r?.code === 'STALE_CHAIN_HEAD');
+    expect(winners).toHaveLength(1);
+    expect(stales).toHaveLength(1);
+
+    const winnerId = winners[0]?.observationId as string;
+    const loserId = stales[0]?.observationId as string;
+    // 败者收到当前链头（=获胜版本），且记录未被写入——语义没有被按拿锁顺序偷偷改写
+    expect(stales[0]?.currentHeadObservationId).toBe(winnerId);
+    expect(stales[0]?.record).toBeNull();
+
+    // 此刻链上只有获胜版本
+    let history = await getHistory(STATION, 'o-700');
+    expect(history.versionCount).toBe(2);
+    expect(history.versions.map((v) => v.observationId)).toEqual(['o-700', winnerId]);
+    expect(history.versions[1]?.supersedesObservationId).toBe('o-700');
+
+    // 败者以当前链头为 expectedHead 重试 → 接到获胜版本之后
+    const loserValue = loserId === 'o-701' ? 5.01 : 5.02;
+    const retry = await ingest(STATION, [
+      corr(loserId, loserValue, winnerId, '2026-08-01T06:08:00.000Z'),
+    ]);
+    expect(retry.results[0]?.status).toBe('corrected');
+    expect(retry.results[0]?.record?.supersedesObservationId).toBe(winnerId);
+
+    // 最终仍是一条线性链：o-700 → 获胜者 → 败者
+    history = await getHistory(STATION, 'o-700');
+    expect(history.versionCount).toBe(3);
+    expect(history.versions.map((v) => v.observationId)).toEqual(['o-700', winnerId, loserId]);
+    expect(history.versions.map((v) => v.supersedesObservationId)).toEqual([null, 'o-700', winnerId]);
+    expect(history.currentObservationId).toBe(loserId);
+
+    // current / effective 视图一致指向链尾
+    const effective = await server().get(`/stations/${STATION}/observations/o-700`).expect(200);
+    expect((effective.body as VersionBody).observationId).toBe(loserId);
+  });
+
+  it('expectedHead 已过时（链头被更早请求推进）→ STALE_CHAIN_HEAD 附当前链头', async () => {
+    await ingest(STATION, [wlBase]);
+    await ingest(STATION, [corr('o-710', 5.1, 'o-700', '2026-08-01T06:06:00.000Z')]);
+    const stale = await ingest(STATION, [corr('o-711', 5.11, 'o-700', '2026-08-01T06:07:00.000Z')]);
+    expect(stale.results[0]?.status).toBe('rejected');
+    expect(stale.results[0]?.code).toBe('STALE_CHAIN_HEAD');
+    expect(stale.results[0]?.currentHeadObservationId).toBe('o-710');
+    // 链未被败者污染
+    const history = await getHistory(STATION, 'o-700');
+    expect(history.versions.map((v) => v.observationId)).toEqual(['o-700', 'o-710']);
+  });
+
+  it('expectedHeadObservationId 缺少 supersedesObservationId → VALIDATION_FAILED', async () => {
+    await ingest(STATION, [wlBase]);
+    const bad: IngestItem = corr('o-712', 5.12, 'o-700', '2026-08-01T06:06:00.000Z');
+    delete bad.supersedesObservationId;
+    const res = await ingest(STATION, [bad]);
+    expect(res.results[0]?.code).toBe('VALIDATION_FAILED');
+  });
+});
+
+describe('batch-20260801-003：迟到雨量 + CAS 更正水位', () => {
+  beforeEach(createStation);
+
+  async function seedBatches1And2(): Promise<void> {
+    await ingest(
+      STATION,
+      [
+        rainItem('o-001', 21.4, '2026-08-01T08:00:00.000Z', '2026-08-01T08:05:11.000Z'),
+        {
+          observationId: 'o-002',
+          type: 'water_level',
+          value: 4.82,
+          unit: 'm',
+          collectedAt: '2026-08-01T08:00:00.000Z',
+          receivedAt: '2026-08-01T08:05:12.000Z',
+        },
+      ],
+      'batch-20260801-001',
+    );
+    await ingest(
+      STATION,
+      [
+        {
+          observationId: 'o-003',
+          type: 'water_level',
+          value: 4.79,
+          unit: 'm',
+          collectedAt: '2026-08-01T08:00:00.000Z',
+          receivedAt: '2026-08-01T08:11:40.000Z',
+          supersedesObservationId: 'o-002',
+        },
+      ],
+      'batch-20260801-002',
+    );
+  }
+
+  const batch3Items: IngestItem[] = [
+    {
+      observationId: 'o-004',
+      type: 'rainfall',
+      value: 3.6,
+      unit: 'mm',
+      collectedAt: '2026-08-01T07:50:00.000Z', // 迟到：采集时间早于既有数据
+      receivedAt: '2026-08-01T09:20:00.000Z',
+    },
+    {
+      observationId: 'o-005',
+      type: 'water_level',
+      value: 4.76,
+      unit: 'm',
+      collectedAt: '2026-08-01T08:00:00.000Z',
+      receivedAt: '2026-08-01T09:20:05.000Z',
+      supersedesObservationId: 'o-003',
+      expectedHeadObservationId: 'o-003',
+    },
+  ];
+
+  it('迟到写入 + CAS 更正后，历史/有效视图/current/keyset 保持同一条线性链；回放与冲突语义正确', async () => {
+    await seedBatches1And2();
+
+    const batch3 = await ingest(STATION, batch3Items, 'batch-20260801-003');
+    expect(batch3.replay).toBe(false);
+    expect(batch3.results[0]?.status).toBe('created');
+    expect(batch3.results[1]?.status).toBe('corrected');
+    expect(batch3.results[1]?.record?.supersedesObservationId).toBe('o-003');
+
+    // 完整历史：水位链 o-002 → o-003 → o-005 线性单链
+    const history = await getHistory(STATION, 'o-002');
+    expect(history.versionCount).toBe(3);
+    expect(history.versions.map((v) => v.observationId)).toEqual(['o-002', 'o-003', 'o-005']);
+    expect(history.versions.map((v) => v.supersedesObservationId)).toEqual([null, 'o-002', 'o-003']);
+    expect(history.currentObservationId).toBe('o-005');
+
+    // 默认有效视图：按采集时间排序，迟到的 o-004(07:50) 在窗口最前；被更正版本不出现
+    const win = await getWindow(STATION, {
+      from: '2026-08-01T00:00:00.000Z',
+      to: '2026-08-02T00:00:00.000Z',
+    });
+    expect(win.items.map((i) => i.observationId)).toEqual(['o-004', 'o-001', 'o-005']);
+
+    // current：雨量当前值仍是 08:00 的 o-001（o-004 采集时间更旧）；水位为 4.76m
+    const current = await server().get(`/stations/${STATION}/current`).expect(200);
+    const currentItems = (current.body as { items: (VersionBody & { type: string })[] }).items;
+    expect(currentItems.find((i) => i.type === 'RAINFALL')?.observationId).toBe('o-001');
+    expect(currentItems.find((i) => i.type === 'WATER_LEVEL')?.value).toBe(4.76);
+
+    // keyset cursor：迟到数据落在窗口前部，分页依旧不重不漏
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const params: Record<string, string> = { limit: '2' };
+      if (cursor) {
+        params.cursor = cursor;
+      }
+      const page = await getWindow(STATION, params);
+      seen.push(...page.items.map((i) => i.observationId));
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    expect(seen).toEqual(['o-004', 'o-001', 'o-005']);
+
+    // 相同载荷重投 batch-20260801-003 → 回放首次逐条结果
+    const replay = await ingest(STATION, batch3Items, 'batch-20260801-003');
+    expect(replay.replay).toBe(true);
+    expect(replay.results).toEqual(batch3.results);
+
+    // 同一 token 不同载荷 → 409 BATCH_TOKEN_CONFLICT
+    const conflict = await server()
+      .post(`/stations/${STATION}/ingest`)
+      .send({ batchId: 'batch-20260801-003', items: [batch3Items[0]] })
+      .expect(409);
+    expect((conflict.body as { code: string }).code).toBe('BATCH_TOKEN_CONFLICT');
   });
 });

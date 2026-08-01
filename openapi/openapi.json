@@ -97,7 +97,7 @@
       "post": {
         "operationId": "ObservationsController_ingest",
         "summary": "批量写入观测（补传）",
-        "description": "逐条独立事务（非整批原子）：每条按 observationId 幂等去重；更正被线性化到校正链链头；断链引用、载荷冲突等仅使该条 rejected，不影响批次其他条目。batchId 为断点 token，整批重投安全。",
+        "description": "逐条独立事务（非整批原子）：每条按 observationId 幂等去重；断链引用、载荷冲突等仅使该条 rejected。更正可携带 expectedHeadObservationId 做乐观并发：链头已推进时该条返回 STALE_CHAIN_HEAD 及当前链头。batchId 为断点 token：同载荷重投回放首次结果，异载荷返回 409 BATCH_TOKEN_CONFLICT。",
         "parameters": [
           {
             "name": "stationId",
@@ -131,6 +131,9 @@
           },
           "404": {
             "description": "站点不存在"
+          },
+          "409": {
+            "description": "BATCH_TOKEN_CONFLICT：同一 batchId 携带不同载荷"
           }
         },
         "tags": [
@@ -454,7 +457,12 @@
           "supersedesObservationId": {
             "type": "string",
             "example": "o-002",
-            "description": "更正：指向被更正观测的 observationId。服务端会将本次更正线性化到该链当前链头之后"
+            "description": "更正：指向被更正观测的 observationId。未携带 expectedHeadObservationId 时，服务端会将本次更正线性化到该链当前链头之后"
+          },
+          "expectedHeadObservationId": {
+            "type": "string",
+            "example": "o-003",
+            "description": "乐观并发：声明客户端看到的链头。仅当写入时链头仍等于该值，更正才推进链头；否则该条返回 STALE_CHAIN_HEAD 并附上当前链头（需以当前链头为 expectedHead 重试）。必须与 supersedesObservationId 一起使用"
           }
         },
         "required": [
@@ -472,7 +480,7 @@
           "batchId": {
             "type": "string",
             "example": "batch-20260801-001",
-            "description": "断点 token：客户端批次标识。同一 token 重投安全（按 observationId 幂等），响应中 replay=true 表示该 token 此前已登记过"
+            "description": "断点 token：客户端批次标识。同一 token + 相同载荷重投 → 回放首次逐条结果（replay=true）；同一 token + 不同载荷 → 409 BATCH_TOKEN_CONFLICT"
           },
           "items": {
             "type": "array",
@@ -594,6 +602,12 @@
           "message": {
             "type": "object",
             "nullable": true
+          },
+          "currentHeadObservationId": {
+            "type": "object",
+            "nullable": true,
+            "example": "o-005",
+            "description": "仅 STALE_CHAIN_HEAD 时返回：写入时刻的当前链头，作为重试时的 expectedHeadObservationId"
           },
           "record": {
             "nullable": true,

@@ -52,6 +52,13 @@ export class IngestItemResultDto {
   @ApiPropertyOptional({ nullable: true })
   message!: string | null;
 
+  @ApiPropertyOptional({
+    nullable: true,
+    example: 'o-005',
+    description: '仅 STALE_CHAIN_HEAD 时返回：写入时刻的当前链头，作为重试时的 expectedHeadObservationId',
+  })
+  currentHeadObservationId!: string | null;
+
   @ApiPropertyOptional({ nullable: true, type: ObservationVersionDto })
   record!: ObservationVersionDto | null;
 }
