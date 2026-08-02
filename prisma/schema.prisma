@@ -1,0 +1,79 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// A hydrometric station (rain gauge or water-level gauge).
+model Station {
+  /// Business station identifier, e.g. "station-cd-17".
+  id          String   @id
+  name        String?
+  /// Physical station type: rainfall gauge or water-level gauge.
+  type        StationType
+  description String?
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  observations Observation[]
+
+  @@map("stations")
+}
+
+enum StationType {
+  RAINFALL
+  WATER_LEVEL
+}
+
+/// An immutable observation event. Observations are never updated or deleted;
+/// corrections are appended as new rows that point to the previous version,
+/// forming a version chain (rootId -> ... -> head).
+model Observation {
+  /// Internal surrogate primary key (used by correction-chain FKs and locks).
+  id        BigInt  @id @default(autoincrement())
+  /// The id the station/device assigned to this observation, e.g. "o-001".
+  /// Used for idempotent de-duplication of retransmitted records.
+  obsId     String  @map("obs_id")
+  stationId String  @map("station_id")
+  /// When the measurement was taken at the device.
+  collectedAt DateTime @map("collected_at") @db.Timestamptz(3)
+  /// When the server received the record. Independent from collectedAt.
+  receivedAt  DateTime @map("received_at") @db.Timestamptz(3)
+  /// Measured value. Kept as Decimal to avoid float drift.
+  value   Decimal @db.Decimal(18, 4)
+  /// Unit of the value, e.g. "mm" or "m".
+  unit    String
+
+  /// Opaque resumable-upload / incremental-query cursor carried by the record.
+  /// The server never interprets its contents; it is echoed back to clients.
+  breakpointToken String? @map("breakpoint_token")
+
+  /// Previous version this record corrects (null for an original observation).
+  /// Points at the internal surrogate id to keep a stable, deterministic chain
+  /// even when business obsIds are retransmitted/idempotent.
+  correctsId BigInt? @map("corrects_id")
+  /// Head of the chain this record belongs to. For an original observation
+  /// this equals its own id; for a correction it is copied from the previous
+  /// version so all versions of one logical observation share one root.
+  rootId BigInt @map("root_id")
+  /// 1-based position in the chain (original = 1, first correction = 2, ...).
+  version Int @default(1)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  station     Station      @relation(fields: [stationId], references: [id])
+  corrects    Observation? @relation("CorrectionChain", fields: [correctsId], references: [id])
+  corrections Observation[] @relation("CorrectionChain")
+
+  /// Idempotency: a given (stationId, obsId) can only be stored once.
+  /// Retransmissions with the same obsId are de-duplicated rather than inserted.
+  @@unique([stationId, obsId], map: "obs_station_obsid_uniq")
+  @@index([stationId, collectedAt])
+  @@index([stationId, rootId, version])
+  @@index([stationId, receivedAt])
+  @@index([stationId, breakpointToken])
+  @@map("observations")
+}
