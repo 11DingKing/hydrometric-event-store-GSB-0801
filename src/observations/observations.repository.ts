@@ -64,6 +64,16 @@ export class ObservationsRepository {
       return { status: "duplicate" };
     }
 
+    if (
+      input.correctsObservationId !== undefined &&
+      input.correctsObservationId === input.observationId
+    ) {
+      return {
+        status: "error",
+        error: "An observation cannot correct itself",
+      };
+    }
+
     let correctsId: string | null = null;
     let rootObservationId = input.observationId;
     let version = 1;
@@ -265,6 +275,47 @@ export class ObservationsRepository {
         orderBy: [{ unit: "asc" }, { collectedAt: "desc" }, { seq: "desc" }],
       }),
     );
+  }
+
+  async aggregateHeads(args: {
+    stationId: string;
+    unit: string;
+    fromCollectedAt?: Date;
+    toCollectedAt?: Date;
+  }): Promise<{
+    observations: ObservationWithRelations[];
+    sum: Prisma.Decimal;
+  }> {
+    const where: Prisma.ObservationWhereInput = {
+      stationId: args.stationId,
+      unit: args.unit,
+      successor: null,
+    };
+    if (
+      args.fromCollectedAt !== undefined ||
+      args.toCollectedAt !== undefined
+    ) {
+      const range: Prisma.DateTimeFilter = {};
+      if (args.fromCollectedAt !== undefined) {
+        range.gte = args.fromCollectedAt;
+      }
+      if (args.toCollectedAt !== undefined) {
+        range.lte = args.toCollectedAt;
+      }
+      where.collectedAt = range;
+    }
+    const observations = await withRetry(() =>
+      this.prisma.observation.findMany({
+        where,
+        include: OBSERVATION_INCLUDE,
+        orderBy: [{ collectedAt: "asc" }, { seq: "asc" }],
+      }),
+    );
+    let sum = new Prisma.Decimal(0);
+    for (const observation of observations) {
+      sum = sum.add(observation.value);
+    }
+    return { observations, sum };
   }
 
   private isUniqueViolation(error: unknown, column: string): boolean {

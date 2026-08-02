@@ -20,6 +20,8 @@ import {
 } from "./dto/observation-page-response.dto";
 import { ObservationResponseDto } from "./dto/observation-response.dto";
 import { QueryObservationsDto } from "./dto/query-observations.dto";
+import { AggregateObservationsDto } from "./dto/aggregate-observations.dto";
+import { AggregateResponseDto } from "./dto/aggregate-response.dto";
 import { BatchIdConflictCode, WriteItemStatus } from "./observations.constants";
 import { decodeCursor, encodeCursor, tryDecodeCursor } from "../common/cursor";
 import { canonicalPayloadHash } from "../common/hash";
@@ -64,7 +66,6 @@ export class ObservationsService {
     const batchId = dto.batchId as string;
     const payloadHash = canonicalPayloadHash({
       items: dto.items,
-      cursor: dto.cursor ?? null,
     });
 
     const claim = await this.batchRequestsRepository.claim(
@@ -363,5 +364,50 @@ export class ObservationsService {
       }
     }
     return Array.from(latestByUnit.values());
+  }
+
+  async aggregate(
+    dto: AggregateObservationsDto,
+  ): Promise<AggregateResponseDto> {
+    const stationExists = await this.stationsService.exists(dto.stationId);
+    if (!stationExists) {
+      throw new NotFoundException(`Station '${dto.stationId}' not found`);
+    }
+
+    const fromCollectedAt =
+      dto.fromCollectedAt !== undefined
+        ? new Date(dto.fromCollectedAt)
+        : undefined;
+    const toCollectedAt =
+      dto.toCollectedAt !== undefined ? new Date(dto.toCollectedAt) : undefined;
+
+    if (
+      (fromCollectedAt !== undefined &&
+        Number.isNaN(fromCollectedAt.getTime())) ||
+      (toCollectedAt !== undefined && Number.isNaN(toCollectedAt.getTime()))
+    ) {
+      throw new BadRequestException("Invalid collectedAt timestamp");
+    }
+
+    const unit = dto.unit ?? "mm";
+    const { observations, sum } = await this.repository.aggregateHeads({
+      stationId: dto.stationId,
+      unit,
+      fromCollectedAt,
+      toCollectedAt,
+    });
+
+    return {
+      stationId: dto.stationId,
+      aggregateId: dto.aggregateId ?? null,
+      unit,
+      fromCollectedAt: fromCollectedAt ?? null,
+      toCollectedAt: toCollectedAt ?? null,
+      count: observations.length,
+      sum: sum.toFixed(4),
+      observations: observations.map((record) =>
+        ObservationResponseDto.fromPrisma(record),
+      ),
+    };
   }
 }

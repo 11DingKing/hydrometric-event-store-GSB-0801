@@ -990,6 +990,349 @@ describe("Hydrometric Event Store (e2e)", () => {
     });
   });
 
+  describe("retry after stale head, cumulative aggregate, and replay", () => {
+    beforeEach(async () => {
+      await request(server)
+        .post("/api/v1/stations")
+        .send({ stationId: STATION });
+      await request(server)
+        .post("/api/v1/observations/batch")
+        .send({
+          stationId: STATION,
+          batchId: "batch-20260801-001",
+          items: [
+            {
+              observationId: "o-001",
+              collectedAt: "2026-08-01T08:00:00.000Z",
+              receivedAt: "2026-08-01T08:05:10.000Z",
+              value: "21.4",
+              unit: "mm",
+            },
+            {
+              observationId: "o-002",
+              collectedAt: "2026-08-01T08:00:00.000Z",
+              receivedAt: "2026-08-01T08:05:12.000Z",
+              value: "4.82",
+              unit: "m",
+            },
+          ],
+        });
+      await request(server)
+        .post("/api/v1/observations/batch")
+        .send({
+          stationId: STATION,
+          batchId: "batch-20260801-002",
+          items: [
+            {
+              observationId: "o-001",
+              collectedAt: "2026-08-01T08:00:00.000Z",
+              receivedAt: "2026-08-01T08:05:10.000Z",
+              value: "21.4",
+              unit: "mm",
+            },
+            {
+              observationId: "o-003",
+              collectedAt: "2026-08-01T08:00:00.000Z",
+              receivedAt: "2026-08-01T09:10:30.000Z",
+              value: "4.79",
+              unit: "m",
+              correctsObservationId: "o-002",
+            },
+          ],
+        });
+      await request(server)
+        .post("/api/v1/observations/batch")
+        .send({
+          stationId: STATION,
+          batchId: "batch-20260801-003",
+          items: [
+            {
+              observationId: "o-004",
+              collectedAt: "2026-08-01T07:50:00.000Z",
+              receivedAt: "2026-08-01T09:20:00.000Z",
+              value: "3.6",
+              unit: "mm",
+            },
+            {
+              observationId: "o-005",
+              collectedAt: "2026-08-01T08:00:00.000Z",
+              receivedAt: "2026-08-01T09:20:00.000Z",
+              value: "4.76",
+              unit: "m",
+              correctsObservationId: "o-003",
+              expectedHeadObservationId: "o-003",
+            },
+          ],
+        });
+    });
+
+    it("retries the failed correction by referencing the winner from currentHead and extends a linear chain", async () => {
+      const first = await request(server)
+        .post("/api/v1/observations/batch")
+        .send({
+          stationId: STATION,
+          batchId: "batch-20260801-004",
+          items: [
+            {
+              observationId: "o-006",
+              collectedAt: "2026-08-01T08:00:00.000Z",
+              receivedAt: "2026-08-01T09:25:00.000Z",
+              value: "4.77",
+              unit: "m",
+              correctsObservationId: "o-003",
+              expectedHeadObservationId: "o-003",
+            },
+          ],
+        })
+        .expect(200);
+      const firstBody = first.body as BatchResponse;
+      expect(firstBody.results[0].status).toBe("stale_chain_head");
+      const winner = firstBody.results[0].currentHead?.observationId;
+      expect(winner).toBe("o-005");
+      expect(firstBody.results[0].currentHead?.version).toBe(3);
+
+      const retry = await request(server)
+        .post("/api/v1/observations/batch")
+        .send({
+          stationId: STATION,
+          batchId: "batch-20260801-005",
+          items: [
+            {
+              observationId: "o-006",
+              collectedAt: "2026-08-01T08:00:00.000Z",
+              receivedAt: "2026-08-01T09:25:05.000Z",
+              value: "4.77",
+              unit: "m",
+              correctsObservationId: winner,
+              expectedHeadObservationId: winner,
+            },
+          ],
+        })
+        .expect(200);
+      const retryBody = retry.body as BatchResponse;
+      expect(retryBody.results[0].status).toBe("corrected");
+      expect(retryBody.results[0].version).toBe(4);
+      expect(retryBody.results[0].correctsObservationId).toBe("o-005");
+
+      const history = await request(server)
+        .get(`/api/v1/observations/o-006/history?stationId=${STATION}`)
+        .expect(200);
+      expect(history.body.count).toBe(4);
+      expect(
+        history.body.versions.map((v: ObservationView) => v.observationId),
+      ).toEqual(["o-002", "o-003", "o-005", "o-006"]);
+      expect(
+        history.body.versions.map((v: ObservationView) => v.version),
+      ).toEqual([1, 2, 3, 4]);
+      expect(
+        history.body.versions.filter((v: ObservationView) => v.isHead),
+      ).toHaveLength(1);
+      const ids = new Set(
+        history.body.versions.map(
+          (v: ObservationView) => v.correctsObservationId,
+        ),
+      );
+      expect(ids.has("o-006")).toBe(false);
+
+      const current = await request(server)
+        .get(`/api/v1/observations/current?stationId=${STATION}&unit=m`)
+        .expect(200);
+      expect((current.body as ObservationView[])[0].observationId).toBe(
+        "o-006",
+      );
+      expect((current.body as ObservationView[])[0].value).toBe("4.7700");
+    });
+
+    it("aggregate-0801-01 sums only head rainfall, includes the late o-004, and excludes corrected versions", async () => {
+      const res = await request(server)
+        .get("/api/v1/observations/aggregate")
+        .query({
+          stationId: STATION,
+          aggregateId: "aggregate-0801-01",
+          unit: "mm",
+          fromCollectedAt: "2026-08-01T00:00:00.000Z",
+          toCollectedAt: "2026-08-02T00:00:00.000Z",
+        })
+        .expect(200);
+      expect(res.body.stationId).toBe(STATION);
+      expect(res.body.unit).toBe("mm");
+      expect(res.body.count).toBe(2);
+      expect(res.body.sum).toBe("25.0000");
+      const ids = res.body.observations
+        .map((o: ObservationView) => o.observationId)
+        .sort();
+      expect(ids).toEqual(["o-001", "o-004"]);
+      for (const o of res.body.observations) {
+        expect(o.isHead).toBe(true);
+      }
+
+      const beforeWindow = await request(server)
+        .get("/api/v1/observations/aggregate")
+        .query({
+          stationId: STATION,
+          unit: "mm",
+          fromCollectedAt: "2026-08-01T07:55:00.000Z",
+          toCollectedAt: "2026-08-02T00:00:00.000Z",
+        })
+        .expect(200);
+      expect(beforeWindow.body.count).toBe(1);
+      expect(beforeWindow.body.sum).toBe("21.4000");
+
+      const waterAgg = await request(server)
+        .get("/api/v1/observations/aggregate")
+        .query({
+          stationId: STATION,
+          unit: "m",
+          fromCollectedAt: "2026-08-01T00:00:00.000Z",
+          toCollectedAt: "2026-08-02T00:00:00.000Z",
+        })
+        .expect(200);
+      expect(waterAgg.body.count).toBe(1);
+      expect(waterAgg.body.sum).toBe("4.7600");
+      expect(waterAgg.body.observations[0].observationId).toBe("o-005");
+    });
+
+    it("replaying batch-20260801-002 with the old cursor does not duplicate, skip late o-004, or form a cycle", async () => {
+      const oldCursorRes = await request(server)
+        .post("/api/v1/observations/batch")
+        .send({
+          stationId: STATION,
+          batchId: "batch-20260801-001",
+          items: [
+            {
+              observationId: "o-001",
+              collectedAt: "2026-08-01T08:00:00.000Z",
+              receivedAt: "2026-08-01T08:05:10.000Z",
+              value: "21.4",
+              unit: "mm",
+            },
+            {
+              observationId: "o-002",
+              collectedAt: "2026-08-01T08:00:00.000Z",
+              receivedAt: "2026-08-01T08:05:12.000Z",
+              value: "4.82",
+              unit: "m",
+            },
+          ],
+        });
+      const oldCursor = (oldCursorRes.body as BatchResponse).nextCursor;
+
+      const beforeCount = await request(server).get(
+        `/api/v1/observations?stationId=${STATION}&includeHistory=true&limit=1000`,
+      );
+      const beforeIds = (beforeCount.body as PageResponse).items.map(
+        (o) => o.observationId,
+      );
+
+      const replay = await request(server)
+        .post("/api/v1/observations/batch")
+        .send({
+          stationId: STATION,
+          batchId: "batch-20260801-002",
+          cursor: oldCursor,
+          items: [
+            {
+              observationId: "o-001",
+              collectedAt: "2026-08-01T08:00:00.000Z",
+              receivedAt: "2026-08-01T08:05:10.000Z",
+              value: "21.4",
+              unit: "mm",
+            },
+            {
+              observationId: "o-003",
+              collectedAt: "2026-08-01T08:00:00.000Z",
+              receivedAt: "2026-08-01T09:10:30.000Z",
+              value: "4.79",
+              unit: "m",
+              correctsObservationId: "o-002",
+            },
+          ],
+        })
+        .expect(200);
+      const replayBody = replay.body as BatchResponse;
+      expect(replayBody.replayed).toBe(true);
+      expect(replayBody.acceptedCount).toBe(1);
+      expect(replayBody.rejectedCount).toBe(1);
+      expect(replayBody.results[0].status).toBe("duplicate");
+      expect(replayBody.results[1].status).toBe("corrected");
+
+      const afterPage = await request(server)
+        .get(
+          `/api/v1/observations?stationId=${STATION}&includeHistory=true&limit=1000&cursor=${oldCursor}`,
+        )
+        .expect(200);
+      const afterIds = (afterPage.body as PageResponse).items.map(
+        (o) => o.observationId,
+      );
+      expect(afterIds).toContain("o-004");
+      const waterVersions = (afterPage.body as PageResponse).items.filter(
+        (o) => o.unit === "m",
+      );
+      const o003count = waterVersions.filter(
+        (o) => o.observationId === "o-003",
+      ).length;
+      const o005count = waterVersions.filter(
+        (o) => o.observationId === "o-005",
+      ).length;
+      expect(o003count).toBe(1);
+      expect(o005count).toBe(1);
+
+      const seenFromOldCursor = new Set<string>();
+      let cursor: string | undefined = oldCursor;
+      for (let page = 0; page < 20; page++) {
+        const q: Record<string, string | number | boolean> = {
+          stationId: STATION,
+          limit: 2,
+          includeHistory: true,
+        };
+        if (cursor) q.cursor = cursor;
+        const pageRes = await request(server)
+          .get("/api/v1/observations")
+          .query(q)
+          .expect(200);
+        const body = pageRes.body as PageResponse;
+        for (const item of body.items) {
+          expect(seenFromOldCursor.has(item.observationId)).toBe(false);
+          seenFromOldCursor.add(item.observationId);
+        }
+        if (!body.nextCursor) break;
+        cursor = body.nextCursor;
+      }
+      expect(seenFromOldCursor.has("o-004")).toBe(true);
+
+      const history = await request(server)
+        .get(`/api/v1/observations/o-005/history?stationId=${STATION}`)
+        .expect(200);
+      expect(
+        history.body.versions.map((v: ObservationView) => v.observationId),
+      ).toEqual(["o-002", "o-003", "o-005"]);
+      expect(
+        history.body.versions.filter((v: ObservationView) => v.isHead),
+      ).toHaveLength(1);
+
+      const agg = await request(server)
+        .get("/api/v1/observations/aggregate")
+        .query({
+          stationId: STATION,
+          unit: "mm",
+          fromCollectedAt: "2026-08-01T00:00:00.000Z",
+          toCollectedAt: "2026-08-02T00:00:00.000Z",
+        })
+        .expect(200);
+      expect(agg.body.sum).toBe("25.0000");
+
+      const afterAll = await request(server)
+        .get(
+          `/api/v1/observations?stationId=${STATION}&includeHistory=true&limit=1000`,
+        )
+        .expect(200);
+      const afterAllIds = (afterAll.body as PageResponse).items
+        .map((o) => o.observationId)
+        .sort();
+      expect(afterAllIds).toEqual(beforeIds.sort());
+    });
+  });
+
   describe("validation", () => {
     it("rejects an empty batch", async () => {
       await request(server)
