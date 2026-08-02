@@ -118,11 +118,12 @@ npx prisma migrate deploy      # 生产/已存在迁移
 npm run seed
 ```
 
-该脚本会：
+该脚本会（每个批次都带 `batchId`，可重复执行回放首次结果）：
 1. 创建站点 `station-cd-17`；
-2. 第一批写入 `o-001`（21.4 mm 雨量）和 `o-002`（4.82 m 水位）；
-3. 第二批携带第一批返回的断点 token：重复 `o-001`（幂等忽略），再用 `o-003` 把 `o-002` 更正为 4.79 m；
-4. 打印当前值与 `o-003` 的完整校正链。
+2. `batch-20260801-001`：写入 `o-001`（21.4 mm 雨量）和 `o-002`（4.82 m 水位）；
+3. `batch-20260801-002`：携带第一批返回的断点 token，重复 `o-001`（幂等忽略），再用 `o-003` 把 `o-002` 更正为 4.79 m；
+4. `batch-20260801-003`：写入迟到雨量 `o-004`（采集 07:50Z、接收 09:20Z，3.6 mm），并用 `o-005` 以 `expectedHeadObservationId=o-003` 把水位链头 `o-003` 更正为 4.76 m（version 3）；
+5. 打印当前值与 `o-005` 的完整校正链（`o-002 → o-003 → o-005`，线性链）。
 
 ### 3.7 启动服务
 
@@ -200,6 +201,17 @@ npm run start:prod
 - `UNIQUE(correctsId)`：每个观测最多被一个后继更正，**数据库层强制链不分叉**。
 - `(stationId, collectedAt)`、`(stationId, unit, seq)`、`(stationId, rootObservationId, version)` 等索引支撑查询。
 
+### BatchRequest（批次幂等凭据）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `stationId` + `batchId` | TEXT PK | 复合主键，`batchId` 是调用方提供的批次幂等 token（如 `batch-20260801-003`） |
+| `payloadHash` | TEXT | 本批次载荷（items + cursor，规范化 JSON 后 SHA-256） |
+| `status` | ENUM | `PROCESSING` / `COMPLETED` |
+| `result` | JSONB | 首次处理的完整响应（回放时原样返回） |
+| `acceptedCount` / `rejectedCount` | INT | 首次处理计数 |
+| `createdAt` / `completedAt` | TIMESTAMPTZ | 认领与完成时间 |
+
 ---
 
 ## 6. API 参考
@@ -230,39 +242,53 @@ curl -X POST http://localhost:3000/api/v1/observations/batch \
   -H 'Content-Type: application/json' \
   -d '{
     "stationId": "station-cd-17",
+    "batchId": "batch-20260801-003",
     "cursor": "<可选，上一批返回的 nextCursor>",
     "items": [
       {
-        "observationId": "o-001",
-        "collectedAt": "2026-08-01T08:00:00.000Z",
-        "receivedAt": "2026-08-01T08:05:10.000Z",
-        "value": "21.4",
+        "observationId": "o-004",
+        "collectedAt": "2026-08-01T07:50:00.000Z",
+        "receivedAt": "2026-08-01T09:20:00.000Z",
+        "value": "3.6",
         "unit": "mm"
       },
       {
-        "observationId": "o-003",
+        "observationId": "o-005",
         "collectedAt": "2026-08-01T08:00:00.000Z",
-        "receivedAt": "2026-08-01T09:10:30.000Z",
-        "value": "4.79",
+        "receivedAt": "2026-08-01T09:20:00.000Z",
+        "value": "4.76",
         "unit": "m",
-        "correctsObservationId": "o-002"
+        "correctsObservationId": "o-003",
+        "expectedHeadObservationId": "o-003"
       }
     ]
   }'
 ```
+
+请求字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `stationId` | 站点 ID |
+| `batchId` | **可选**批次幂等 token。相同 `(stationId, batchId)` 且载荷一致时回放首次结果；载荷不一致返回 `409 BATCH_ID_CONFLICT` |
+| `cursor` | 可选断点 token |
+| `items[].correctsObservationId` | 被更正的前一版本；必须是当前链头 |
+| `items[].expectedHeadObservationId` | **可选**乐观并发：提交方认为的当前链头；与实际不符返回 `stale_chain_head` |
 
 响应（逐条结果）：
 
 ```json
 {
   "stationId": "station-cd-17",
+  "batchId": "batch-20260801-003",
+  "replayed": false,
   "cursor": null,
-  "nextCursor": "eyJ2IjoxLCJzZXEiOiIzIn0",
+  "nextCursor": "eyJ2IjoxLCJzZXEiOiI1In0",
   "acceptedCount": 2,
   "rejectedCount": 0,
   "results": [
-    { "observationId": "o-001", "status": "created", "version": 1, "correctsObservationId": null },
-    { "observationId": "o-003", "status": "corrected", "version": 2, "correctsObservationId": "o-002" }
+    { "observationId": "o-004", "status": "created", "version": 1, "correctsObservationId": null, "currentHead": null },
+    { "observationId": "o-005", "status": "corrected", "version": 3, "correctsObservationId": "o-003", "currentHead": null }
   ]
 }
 ```
@@ -274,9 +300,15 @@ curl -X POST http://localhost:3000/api/v1/observations/batch \
 | `created` | 新建一条初始观测（新链） |
 | `corrected` | 作为新版本追加到校正链 |
 | `duplicate` | `(stationId, observationId)` 已存在，幂等忽略 |
-| `conflict` | 目标观测已被其他版本更正（并发更正失败），应对最新 head 重试 |
+| `stale_chain_head` | 预期链头与实际链头不一致（含并发更正落败），在 `currentHead` 中回传当前链头，应对其重试 |
 | `broken_chain` | `correctsObservationId` 指向的观测不存在（断链） |
 | `error` | 其他错误（详见 `error` 字段） |
+
+`stale_chain_head` 时的 `currentHead` 形如：
+
+```json
+{ "observationId": "o-005", "version": 3, "value": "4.7600", "unit": "m" }
+```
 
 ### 6.3 时间窗分页查询
 
@@ -343,19 +375,29 @@ curl "http://localhost:3000/api/v1/observations/o-003/history?stationId=station-
 **明确策略：逐条返回结果（partial success），不整批原子失败。**
 
 - 每个 `item` 在一次独立的数据库写入中落库（单条 INSERT 本身原子）。
-- 重复 → `duplicate`；断链 → `broken_chain`；并发冲突 → `conflict`，均不影响批次中其他条目。
+- 重复 → `duplicate`；断链 → `broken_chain`；预期链头过期/并发落败 → `stale_chain_head`，均不影响批次中其他条目。
 - 批次在服务端按数组顺序处理；同一批次内后一条可以更正前一条（前一条已提交可见）。
-- 若中途发生基础设施故障（如进程崩溃、数据库断连），**已成功写入的条目保留，未处理的条目不写入**；客户端重传整批即可，重复数据被幂等忽略，不会产生重复或脏数据。
+- 若中途发生基础设施故障（如进程崩溃、数据库断连），**已成功写入的条目保留，未处理的条目不写入**；携带相同 `batchId` 重传整批即可：已写入的数据被幂等忽略，首次处理结果被原样回放，不会产生重复或脏数据。
 - 对瞬时的引擎断连/连接池超时，repository 层带有限制次数的指数退避重试；由于写入以 `observationId` 幂等，重试是安全的。
 
-### 7.2 校正链与并发更正
+### 7.2 校正链、乐观链头与并发更正
 
 - 更正必须通过 `correctsObservationId` 引用一个**已存在且仍是当前 head** 的观测。
+- `expectedHeadObservationId` 是可选的乐观并发字段：提交方声明“我认为当前链头是 X”。若实际链头已前进，返回 `stale_chain_head` 并在 `currentHead` 中回传当前链头，提交方据此重试。
 - 每条记录不可变；更正只会新增一条版本，从不更新或覆盖旧值。
 - `correctsId` 上的 **UNIQUE 约束**保证任一版本至多一个后继，因此链是线性的，不可能出现分叉。
-- 两个请求并发更正同一观测时：两者都尝试插入指向同一父版本的记录，数据库唯一约束只允许一个成功；另一个收到 `conflict`。客户端应针对最新 head 重新提交更正。结果链唯一确定。
+- 两个请求并发更正同一观测时（例如 `o-005`、`o-006` 都以 `o-003` 为预期链头）：两者都尝试插入指向同一父版本的记录，数据库唯一约束只允许一个成功（`corrected`）；另一个收到 `stale_chain_head`，`currentHead` 指向获胜的新版本。结果链唯一确定，默认视图与完整历史都只是一条线性链。
 
-### 7.3 断点 token 与分页一致性
+### 7.3 批次幂等（batchId）
+
+- `batchId` 是可选的批次幂等 token，以 `(stationId, batchId)` 为主键。
+- 首次提交：认领（PROCESSING）→ 逐条处理 → 写入结果（COMPLETED）。
+- 相同 `(stationId, batchId)` + **相同载荷**：回放首次结果，响应 `replayed: true`，不重复写入任何观测。
+- 相同 `(stationId, batchId)` + **不同载荷**：返回 `409 BATCH_ID_CONFLICT`（token 冲突），防止调用方误用同一批次号提交不同数据。
+- 相同 `(stationId, batchId)` + 相同载荷并发提交：其中一个处理，其余轮询等待后回放同一结果（claim + poll，唯一结果）。
+- 载荷哈希基于规范化后的 `{ items, cursor }`（键排序、稳定 JSON），与字段顺序无关。
+
+### 7.4 断点 token 与分页一致性
 
 - 断点 token 是不透明的 base64url 字符串，内部编码单调递增的入库序列号 `seq`。
 - 写入响应返回 `nextCursor`，可作为下一批 `cursor` 续传，也可作为查询起点。
@@ -365,7 +407,7 @@ curl "http://localhost:3000/api/v1/observations/o-003/history?stationId=station-
   - **不混版本**：每条 SQL 语句在 PostgreSQL MVCC 快照上执行，同一响应内要么看到更正前、要么看到更正后，不会把一条链的新旧版本混在同一响应里。`includeHistory=false` 时通过 `successor IS NULL` 只返回 head。
 - 跨越多个分页请求时，每一页是各自时间点的一致快照；实时追加写入会被后续页捕获（这正是“边写边查不漏”的语义）。
 
-### 7.4 当前值
+### 7.5 当前值
 
 当前值取每个单位的 head 中 `collectedAt` 最新的一条。由于 head 判定使用 `NOT EXISTS successor`，在 MVCC 下不会返回已被更正的旧版本。
 
@@ -378,7 +420,10 @@ curl "http://localhost:3000/api/v1/observations/o-003/history?stationId=station-
 - 站点创建/重复/不存在；
 - 初始场景（新建、重复、链式更正、当前值、完整历史）；
 - 重复幂等、断链引用、小数精度；
-- 两个并发更正同一观测 → 一个 `corrected` 一个 `conflict`，链仍唯一；
+- 两个并发更正同一观测 → 一个 `corrected` 一个 `stale_chain_head`（回传当前链头），链仍唯一；
+- `expectedHeadObservationId` 过期返回 `stale_chain_head`；
+- `o-005`/`o-006` 并发以 `o-003` 为预期链头 → 恰一个成功，另一个回传获胜链头，链仍线性；
+- `batchId` 幂等：相同载荷回放首次结果（`replayed:true`）、不同载荷返回 `409 BATCH_ID_CONFLICT`、相同载荷并发提交只处理一次；
 - 时间窗过滤、keyset 分页无重复无遗漏；
 - `includeHistory` 展开全部版本；
 - 数百条混合批次（重复 + 乱序 + 链式更正 + 断链）的逐条结果与查询；

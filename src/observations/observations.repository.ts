@@ -1,9 +1,9 @@
-import { Injectable } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
-import { randomUUID } from 'node:crypto';
-import { PrismaService } from '../prisma/prisma.service';
-import { withRetry } from '../common/retry';
-import type { ObservationWithRelations } from './dto/observation-response.dto';
+import { Injectable } from "@nestjs/common";
+import { Prisma } from "@prisma/client";
+import { randomUUID } from "node:crypto";
+import { PrismaService } from "../prisma/prisma.service";
+import { withRetry } from "../common/retry";
+import type { ObservationWithRelations } from "./dto/observation-response.dto";
 
 export interface WriteObservationInput {
   observationId: string;
@@ -12,14 +12,29 @@ export interface WriteObservationInput {
   value: string;
   unit: string;
   correctsObservationId?: string;
+  expectedHeadObservationId?: string;
 }
 
-export type WriteObservationStatus = 'created' | 'corrected' | 'duplicate' | 'conflict' | 'broken_chain' | 'error';
+export interface ChainHeadInfo {
+  observationId: string;
+  version: number;
+  value: string;
+  unit: string;
+}
+
+export type WriteObservationStatus =
+  | "created"
+  | "corrected"
+  | "duplicate"
+  | "stale_chain_head"
+  | "broken_chain"
+  | "error";
 
 export type WriteObservationResult =
-  | { status: 'created' | 'corrected'; record: ObservationWithRelations }
-  | { status: 'duplicate' | 'conflict' | 'broken_chain' }
-  | { status: 'error'; error: string };
+  | { status: "created" | "corrected"; record: ObservationWithRelations }
+  | { status: "duplicate" | "broken_chain" }
+  | { status: "stale_chain_head"; currentHead: ChainHeadInfo }
+  | { status: "error"; error: string };
 
 const OBSERVATION_INCLUDE = {
   corrects: { select: { observationId: true } },
@@ -30,15 +45,23 @@ const OBSERVATION_INCLUDE = {
 export class ObservationsRepository {
   constructor(private readonly prisma: PrismaService) {}
 
-  async writeOne(stationId: string, input: WriteObservationInput): Promise<WriteObservationResult> {
+  async writeOne(
+    stationId: string,
+    input: WriteObservationInput,
+  ): Promise<WriteObservationResult> {
     const duplicate = await withRetry(() =>
       this.prisma.observation.findUnique({
-        where: { observations_station_observation_key: { stationId, observationId: input.observationId } },
+        where: {
+          observations_station_observation_key: {
+            stationId,
+            observationId: input.observationId,
+          },
+        },
         select: { id: true },
       }),
     );
     if (duplicate) {
-      return { status: 'duplicate' };
+      return { status: "duplicate" };
     }
 
     let correctsId: string | null = null;
@@ -55,15 +78,40 @@ export class ObservationsRepository {
               observationId: correctsObservationId,
             },
           },
-          select: { id: true, rootObservationId: true, version: true },
+          select: { id: true, rootObservationId: true },
         }),
       );
       if (!parent) {
-        return { status: 'broken_chain' };
+        return { status: "broken_chain" };
       }
-      correctsId = parent.id;
-      rootObservationId = parent.rootObservationId;
-      version = parent.version + 1;
+
+      const head = await this.findHeadByRoot(
+        stationId,
+        parent.rootObservationId,
+      );
+      if (head === null) {
+        return { status: "broken_chain" };
+      }
+
+      if (correctsObservationId !== head.observationId) {
+        return {
+          status: "stale_chain_head",
+          currentHead: this.toChainHeadInfo(head),
+        };
+      }
+      if (
+        input.expectedHeadObservationId !== undefined &&
+        input.expectedHeadObservationId !== head.observationId
+      ) {
+        return {
+          status: "stale_chain_head",
+          currentHead: this.toChainHeadInfo(head),
+        };
+      }
+
+      correctsId = head.id;
+      rootObservationId = head.rootObservationId;
+      version = head.version + 1;
     }
 
     try {
@@ -84,16 +132,53 @@ export class ObservationsRepository {
           include: OBSERVATION_INCLUDE,
         }),
       );
-      return { status: correctsId !== null ? 'corrected' : 'created', record };
+      return { status: correctsId !== null ? "corrected" : "created", record };
     } catch (error) {
-      if (this.isUniqueViolation(error, 'corrects_id')) {
-        return { status: 'conflict' };
+      if (this.isUniqueViolation(error, "corrects_id")) {
+        const head = await this.findHeadByRoot(stationId, rootObservationId);
+        if (head) {
+          return {
+            status: "stale_chain_head",
+            currentHead: this.toChainHeadInfo(head),
+          };
+        }
+        return {
+          status: "stale_chain_head",
+          currentHead: {
+            observationId: "",
+            version: 0,
+            value: "",
+            unit: input.unit,
+          },
+        };
       }
-      if (this.isUniqueViolation(error, 'observation_id')) {
-        return { status: 'duplicate' };
+      if (this.isUniqueViolation(error, "observation_id")) {
+        return { status: "duplicate" };
       }
-      return { status: 'error', error: this.errorMessage(error) };
+      return { status: "error", error: this.errorMessage(error) };
     }
+  }
+
+  async findHeadByRoot(
+    stationId: string,
+    rootObservationId: string,
+  ): Promise<ObservationWithRelations | null> {
+    return withRetry(() =>
+      this.prisma.observation.findFirst({
+        where: { stationId, rootObservationId, successor: null },
+        include: OBSERVATION_INCLUDE,
+        orderBy: { version: "desc" },
+      }),
+    );
+  }
+
+  private toChainHeadInfo(record: ObservationWithRelations): ChainHeadInfo {
+    return {
+      observationId: record.observationId,
+      version: record.version,
+      value: record.value.toFixed(4),
+      unit: record.unit,
+    };
   }
 
   async findPage(args: {
@@ -114,7 +199,10 @@ export class ObservationsRepository {
     if (args.unit !== undefined) {
       where.unit = args.unit;
     }
-    if (args.fromCollectedAt !== undefined || args.toCollectedAt !== undefined) {
+    if (
+      args.fromCollectedAt !== undefined ||
+      args.toCollectedAt !== undefined
+    ) {
       const range: Prisma.DateTimeFilter = {};
       if (args.fromCollectedAt !== undefined) {
         range.gte = args.fromCollectedAt;
@@ -132,7 +220,7 @@ export class ObservationsRepository {
       this.prisma.observation.findMany({
         where,
         include: OBSERVATION_INCLUDE,
-        orderBy: { seq: 'asc' },
+        orderBy: { seq: "asc" },
         take: args.take,
       }),
     );
@@ -141,10 +229,15 @@ export class ObservationsRepository {
   async findHistory(
     stationId: string,
     observationId: string,
-  ): Promise<{ rootObservationId: string; versions: ObservationWithRelations[] } | null> {
+  ): Promise<{
+    rootObservationId: string;
+    versions: ObservationWithRelations[];
+  } | null> {
     const target = await withRetry(() =>
       this.prisma.observation.findUnique({
-        where: { observations_station_observation_key: { stationId, observationId } },
+        where: {
+          observations_station_observation_key: { stationId, observationId },
+        },
         select: { rootObservationId: true },
       }),
     );
@@ -155,31 +248,39 @@ export class ObservationsRepository {
       this.prisma.observation.findMany({
         where: { stationId, rootObservationId: target.rootObservationId },
         include: OBSERVATION_INCLUDE,
-        orderBy: [{ version: 'asc' }, { seq: 'asc' }],
+        orderBy: [{ version: "asc" }, { seq: "asc" }],
       }),
     );
     return { rootObservationId: target.rootObservationId, versions };
   }
 
-  async findLatestHeads(stationId: string, unit?: string): Promise<ObservationWithRelations[]> {
+  async findLatestHeads(
+    stationId: string,
+    unit?: string,
+  ): Promise<ObservationWithRelations[]> {
     return withRetry(() =>
       this.prisma.observation.findMany({
         where: { stationId, unit, successor: null },
         include: OBSERVATION_INCLUDE,
-        orderBy: [{ unit: 'asc' }, { collectedAt: 'desc' }, { seq: 'desc' }],
+        orderBy: [{ unit: "asc" }, { collectedAt: "desc" }, { seq: "desc" }],
       }),
     );
   }
 
   private isUniqueViolation(error: unknown, column: string): boolean {
-    if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') {
+    if (
+      !(error instanceof Prisma.PrismaClientKnownRequestError) ||
+      error.code !== "P2002"
+    ) {
       return false;
     }
-    const target = error.meta?.['target'];
+    const target = error.meta?.["target"];
     if (Array.isArray(target)) {
-      return target.some((value) => typeof value === 'string' && value.includes(column));
+      return target.some(
+        (value) => typeof value === "string" && value.includes(column),
+      );
     }
-    if (typeof target === 'string') {
+    if (typeof target === "string") {
       return target.includes(column);
     }
     return false;
@@ -189,6 +290,6 @@ export class ObservationsRepository {
     if (error instanceof Error) {
       return error.message;
     }
-    return 'Unknown error';
+    return "Unknown error";
   }
 }

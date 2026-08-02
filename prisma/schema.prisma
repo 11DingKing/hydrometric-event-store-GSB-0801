@@ -13,9 +13,33 @@ model Station {
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
-  observations Observation[]
+  observations  Observation[]
+  batchRequests BatchRequest[]
 
   @@map("stations")
+}
+
+enum BatchStatus {
+  PROCESSING
+  COMPLETED
+}
+
+model BatchRequest {
+  stationId     String      @map("station_id")
+  batchId       String      @map("batch_id")
+  payloadHash   String      @map("payload_hash")
+  status        BatchStatus @default(PROCESSING)
+  result        Json?       @db.JsonB
+  acceptedCount Int         @default(0) @map("accepted_count")
+  rejectedCount Int         @default(0) @map("rejected_count")
+  createdAt     DateTime    @default(now()) @map("created_at")
+  completedAt   DateTime?   @map("completed_at")
+
+  station Station @relation(fields: [stationId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([stationId, batchId])
+  @@index([stationId, status], name: "batch_requests_station_status_idx")
+  @@map("batch_requests")
 }
 
 model Observation {
