@@ -7,6 +7,9 @@ import { Observation, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { StationRepository } from '../station/station.repository';
 import { InvalidBreakpointTokenError, decodeToken, encodeToken } from '../common/breakpoint-token';
+import { BatchIdConflictException } from '../common/errors/batch-id-conflict.exception';
+import { StaleChainHeadException } from '../common/errors/stale-chain-head.exception';
+import { hashPayload } from '../common/payload-hash';
 import { BatchWriteDto } from './dto/batch-write.dto';
 import {
   BatchWriteResultDto,
@@ -28,6 +31,7 @@ interface NormalizedInput {
   unit: string;
   breakpointToken: string | null;
   correctsObsId: string | null;
+  expectedHeadObservationId: string | null;
 }
 
 const MAX_CORRECTION_HOPS = 100;
@@ -51,123 +55,177 @@ export class ObservationService {
 
     const inputs = this.normalizeAndValidate(stationId, dto);
     const { dedupedInputs, intraBatchDuplicates } = this.detectIntraBatchDuplicates(inputs);
+    const payloadHash = hashPayload(dto.observations);
 
     // The whole batch is wrapped in a single transaction and uses SELECT ...
-    // FOR UPDATE on correction-chain roots. A broken-chain reference, conflicting
-    // duplicate, or any other validation failure aborts the transaction and
-    // rolls back every record in the batch.
+    // FOR UPDATE on correction-chain roots plus an expected-head optimistic
+    // check. A broken-chain reference, conflicting duplicate, stale head, or
+    // any other validation failure aborts the transaction and rolls back
+    // every record in the batch (including the batchId idempotency record).
     return this.repository.runInTransaction(async (tx) => {
-      // Load both the records whose obsIds are being written AND any records
-      // they correct, so cross-batch corrections can resolve their target.
-      const lookupIds = new Set<string>(dedupedInputs.map((i) => i.obsId));
-      for (const input of dedupedInputs) {
-        if (input.correctsObsId) {
-          lookupIds.add(input.correctsObsId);
-        }
+      // Serialize concurrent requests sharing the same batchId so replays
+      // never race with the original ingest (advisory lock is auto-released
+      // at commit/rollback).
+      if (dto.batchId) {
+        await this.repository.acquireBatchLock(tx, stationId, dto.batchId);
       }
-      const existing = await this.repository.findManyByObsIds(
-        tx,
-        stationId,
-        [...lookupIds],
-      );
-      const existingByObsId = new Map(existing.map((o) => [o.obsId, o]));
 
-      const originals: NormalizedInput[] = [];
-      const corrections: NormalizedInput[] = [];
-      const insertedObsIds: string[] = [];
-      const duplicateObsIds: string[] = [];
-      let duplicatesSkipped = intraBatchDuplicates;
-      let correctionsAppended = 0;
-
-      // Resolve each item against already-persisted records.
-      for (const input of dedupedInputs) {
-        const existingRecord = existingByObsId.get(input.obsId);
-        if (existingRecord) {
-          if (this.isIdempotentDuplicate(existingRecord, input)) {
-            duplicatesSkipped += 1;
-            duplicateObsIds.push(input.obsId);
-            continue;
+      // --- Batch-level idempotency (batchId) -------------------------------
+      // If a batchId was supplied and already processed, either replay the
+      // stored result (identical payload) or reject as a token conflict
+      // (different payload). The unique (stationId, batchId) index guarantees
+      // exactly-once processing even under concurrent replays.
+      if (dto.batchId) {
+        const prior = await this.repository.findBatchRequest(tx, stationId, dto.batchId);
+        if (prior) {
+          if (prior.payloadHash !== payloadHash) {
+            throw new BatchIdConflictException(dto.batchId);
           }
-          throw new BadRequestException(
-            `Observation '${input.obsId}' already exists with different content; raw observations are immutable`,
-          );
-        }
-
-        if (input.correctsObsId) {
-          corrections.push(input);
-        } else {
-          originals.push(input);
+          return prior.result as unknown as BatchWriteResultDto;
         }
       }
 
-      // Insert originals first. They own rootId == their own id, so we insert
-      // with a placeholder then set rootId to the generated id.
-      for (const original of originals) {
-        const created = await this.repository.insertOriginal(tx, {
-          ...original,
-          rootId: 0n,
-          version: 1,
+      const result = await this.ingestBatch(tx, stationId, dedupedInputs, intraBatchDuplicates);
+
+      if (dto.batchId) {
+        await this.repository.createBatchRequest(tx, {
+          batchId: dto.batchId,
+          stationId,
+          payloadHash,
+          itemCount: dto.observations.length,
+          result: result as unknown as Prisma.InputJsonValue,
         });
-        await this.setRootId(tx, created.id, created.id);
-        created.rootId = created.id;
-        existingByObsId.set(created.obsId, created);
-        insertedObsIds.push(created.obsId);
       }
-
-      // Topologically order corrections within the batch so a correction that
-      // targets another record in this same batch is inserted after its target.
-      const ordered = this.orderCorrections(corrections);
-      for (const correction of ordered) {
-        const targetObsId = correction.correctsObsId;
-        if (!targetObsId) continue;
-
-        const target = existingByObsId.get(targetObsId);
-        if (!target) {
-          throw new BadRequestException(
-            `Correction '${correction.obsId}' references unknown observation '${targetObsId}' (broken chain)`,
-          );
-        }
-        if (target.unit !== correction.unit) {
-          throw new BadRequestException(
-            `Correction '${correction.obsId}' unit '${correction.unit}' does not match target unit '${target.unit}'`,
-          );
-        }
-
-        // Serialize concurrent corrections to the same chain by locking the
-        // root row, then appending at the current head. This guarantees a
-        // single, linear, deterministic chain even under concurrent requests.
-        const lockedRoot = await this.repository.lockRootForUpdate(tx, target.rootId);
-        if (!lockedRoot) {
-          throw new BadRequestException(
-            `Correction chain root for '${targetObsId}' is missing`,
-          );
-        }
-        const head = await this.repository.findChainHeadByRootId(tx, target.rootId);
-        if (!head) {
-          throw new BadRequestException(
-            `Correction chain head for '${targetObsId}' is missing`,
-          );
-        }
-
-        const created = await this.repository.insertCorrection(tx, {
-          ...correction,
-          correctsId: head.id,
-          rootId: target.rootId,
-          version: head.version + 1,
-        });
-        existingByObsId.set(created.obsId, created);
-        insertedObsIds.push(created.obsId);
-        correctionsAppended += 1;
-      }
-
-      return {
-        inserted: insertedObsIds.length,
-        duplicatesSkipped,
-        correctionsAppended,
-        insertedObsIds,
-        duplicateObsIds,
-      } satisfies BatchWriteResultDto;
+      return result;
     });
+  }
+
+  private async ingestBatch(
+    tx: DbClient,
+    stationId: string,
+    dedupedInputs: NormalizedInput[],
+    intraBatchDuplicates: number,
+  ): Promise<BatchWriteResultDto> {
+    // Load both the records whose obsIds are being written AND any records
+    // they correct, so cross-batch corrections can resolve their target.
+    const lookupIds = new Set<string>(dedupedInputs.map((i) => i.obsId));
+    for (const input of dedupedInputs) {
+      if (input.correctsObsId) {
+        lookupIds.add(input.correctsObsId);
+      }
+    }
+    const existing = await this.repository.findManyByObsIds(
+      tx,
+      stationId,
+      [...lookupIds],
+    );
+    const existingByObsId = new Map(existing.map((o) => [o.obsId, o]));
+
+    const originals: NormalizedInput[] = [];
+    const corrections: NormalizedInput[] = [];
+    const insertedObsIds: string[] = [];
+    const duplicateObsIds: string[] = [];
+    let duplicatesSkipped = intraBatchDuplicates;
+    let correctionsAppended = 0;
+
+    // Resolve each item against already-persisted records.
+    for (const input of dedupedInputs) {
+      const existingRecord = existingByObsId.get(input.obsId);
+      if (existingRecord) {
+        if (this.isIdempotentDuplicate(existingRecord, input)) {
+          duplicatesSkipped += 1;
+          duplicateObsIds.push(input.obsId);
+          continue;
+        }
+        throw new BadRequestException(
+          `Observation '${input.obsId}' already exists with different content; raw observations are immutable`,
+        );
+      }
+
+      if (input.correctsObsId) {
+        corrections.push(input);
+      } else {
+        originals.push(input);
+      }
+    }
+
+    // Insert originals first. They own rootId == their own id, so we insert
+    // with a placeholder then set rootId to the generated id.
+    for (const original of originals) {
+      const created = await this.repository.insertOriginal(tx, {
+        ...original,
+        rootId: 0n,
+        version: 1,
+      });
+      await this.setRootId(tx, created.id, created.id);
+      created.rootId = created.id;
+      existingByObsId.set(created.obsId, created);
+      insertedObsIds.push(created.obsId);
+    }
+
+    // Topologically order corrections within the batch so a correction that
+    // targets another record in this same batch is inserted after its target.
+    const ordered = this.orderCorrections(corrections);
+    for (const correction of ordered) {
+      const targetObsId = correction.correctsObsId;
+      if (!targetObsId) continue;
+
+      const target = existingByObsId.get(targetObsId);
+      if (!target) {
+        throw new BadRequestException(
+          `Correction '${correction.obsId}' references unknown observation '${targetObsId}' (broken chain)`,
+        );
+      }
+      if (target.unit !== correction.unit) {
+        throw new BadRequestException(
+          `Correction '${correction.obsId}' unit '${correction.unit}' does not match target unit '${target.unit}'`,
+        );
+      }
+
+      // Serialize concurrent corrections to the same chain by locking the
+      // root row, then appending at the current head. This guarantees a
+      // single, linear, deterministic chain even under concurrent requests.
+      const lockedRoot = await this.repository.lockRootForUpdate(tx, target.rootId);
+      if (!lockedRoot) {
+        throw new BadRequestException(
+          `Correction chain root for '${targetObsId}' is missing`,
+        );
+      }
+      const head = await this.repository.findChainHeadByRootId(tx, target.rootId);
+      if (!head) {
+        throw new BadRequestException(
+          `Correction chain head for '${targetObsId}' is missing`,
+        );
+      }
+
+      // Optimistic concurrency: if the client stated which obsId it expects
+      // as the current head, verify it still is. If another correction
+      // advanced the chain first, reject with STALE_CHAIN_HEAD and return the
+      // actual current head so the client can rebase.
+      if (correction.expectedHeadObservationId) {
+        if (head.obsId !== correction.expectedHeadObservationId) {
+          throw new StaleChainHeadException(this.serializeObservation(head));
+        }
+      }
+
+      const created = await this.repository.insertCorrection(tx, {
+        ...correction,
+        correctsId: head.id,
+        rootId: target.rootId,
+        version: head.version + 1,
+      });
+      existingByObsId.set(created.obsId, created);
+      insertedObsIds.push(created.obsId);
+      correctionsAppended += 1;
+    }
+
+    return {
+      inserted: insertedObsIds.length,
+      duplicatesSkipped,
+      correctionsAppended,
+      insertedObsIds,
+      duplicateObsIds,
+    } satisfies BatchWriteResultDto;
   }
 
   // ---------------------------------------------------------------------------
@@ -296,6 +354,7 @@ export class ObservationService {
         unit: o.unit,
         breakpointToken: o.breakpointToken ?? null,
         correctsObsId: o.correctsObsId ?? null,
+        expectedHeadObservationId: o.expectedHeadObservationId ?? null,
       };
     });
   }
@@ -401,11 +460,8 @@ export class ObservationService {
     };
   }
 
-  private serializeChain(chain: Observation[]): ObservationDto {
-    if (chain.length === 0) {
-      throw new Error('serializeChain called with empty chain');
-    }
-    const versions = chain.map((v) => ({
+  private serializeObservation(v: Observation): ObservationDto {
+    return {
       id: v.id.toString(),
       obsId: v.obsId,
       stationId: v.stationId,
@@ -418,7 +474,14 @@ export class ObservationService {
       rootId: v.rootId.toString(),
       version: v.version,
       createdAt: v.createdAt.toISOString(),
-    }));
+    };
+  }
+
+  private serializeChain(chain: Observation[]): ObservationDto {
+    if (chain.length === 0) {
+      throw new Error('serializeChain called with empty chain');
+    }
+    const versions = chain.map((v) => this.serializeObservation(v));
     const latest = versions[versions.length - 1];
     return { ...latest, versions } as ObservationDto & { versions: ObservationDto[] };
   }

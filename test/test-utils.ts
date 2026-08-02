@@ -30,9 +30,11 @@ export function getPrisma(): PrismaClient {
 
 export async function resetDatabase(prisma: PrismaClient): Promise<void> {
   await prisma.observation.deleteMany();
+  await prisma.batchRequest.deleteMany();
   await prisma.station.deleteMany();
-  // Reset the auto-increment id sequence so pagination tests are deterministic.
+  // Reset the auto-increment id sequences so pagination tests are deterministic.
   await prisma.$executeRawUnsafe('ALTER SEQUENCE observations_id_seq RESTART WITH 1;');
+  await prisma.$executeRawUnsafe('ALTER SEQUENCE batch_requests_id_seq RESTART WITH 1;');
 }
 
 export async function closeApp(app: INestApplication, prisma: PrismaClient): Promise<void> {

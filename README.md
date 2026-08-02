@@ -215,6 +215,40 @@ POST /stations/station-cd-17/observations/batch
 }
 ```
 
+### 乐观并发：`expectedHeadObservationId` 与 `STALE_CHAIN_HEAD`
+
+更正记录可携带 `expectedHeadObservationId`，声明客户端认为的当前链头 obsId。服务端在 `SELECT ... FOR UPDATE` 锁住链根并读出最新链头后校验：
+
+- 若链头 obsId 与声明一致 → 追加新版本；
+- 若链已被其他更正推进 → 返回 **409**，错误码 `STALE_CHAIN_HEAD`，并在响应体 `currentHead` 中带回**当前链头**，客户端据此 rebase 后重试。
+
+`o-005`、`o-006` 并发以 `o-003` 为预期链头提交时，只有一个成功（链头变为自己），另一个收到 `STALE_CHAIN_HEAD` 以及赢家的观测作为 `currentHead`。校正链始终是一条线性链，不会产生分叉。
+
+```jsonc
+// POST /stations/station-cd-17/observations/batch
+{
+  "batchId": "batch-20260801-003",
+  "observations": [
+    { /* o-004 迟到雨量 */ },
+    {
+      "obsId": "o-005",
+      "value": 4.76,
+      "unit": "m",
+      "correctsObsId": "o-003",
+      "expectedHeadObservationId": "o-003"
+    }
+  ]
+}
+```
+
+### 批次幂等：`batchId`
+
+请求体顶层可选 `batchId`（如 `batch-20260801-003`）：
+
+- **相同 batchId + 完全相同载荷**：回放首次结果（不重复落库）。载荷经规范化后 SHA-256 哈希比对，数组/字段顺序不影响判定。
+- **相同 batchId + 不同载荷**：返回 **409**，错误码 `BATCH_ID_CONFLICT`，提示 token 冲突。
+- 并发同 batchId 请求通过 PostgreSQL 事务级咨询锁串行化，保证恰好处理一次。
+
 ### 查询参数（列表）
 
 | 参数 | 说明 |
@@ -267,13 +301,14 @@ POST /stations/station-cd-17/observations/batch
 测试位于 `test/`：
 
 - `hydrometric.e2e-spec.ts`：站点、两批场景、原子失败、乱序、链式更正、并发更正、断点分页、时间窗、历史展开。
+- `concurrency.e2e-spec.ts`：`STALE_CHAIN_HEAD` 乐观并发（含 o-005/o-006 并发只有一个成功）、`batchId` 幂等回放/冲突/并发回放、线性链不变。
 - `stress.e2e-spec.ts`：千条批次（重复+乱序+链式更正）、末尾断链整批回滚、持续写入并发分页的一致性。
 
 ```bash
 npm test
 ```
 
-当前测试结果：**18 个用例全部通过**。
+当前测试结果：**25 个用例全部通过**。
 
 ---
 
@@ -283,6 +318,10 @@ npm test
 src/
   common/
     breakpoint-token.ts        # 断点 token 编解码（base64url 游标）
+    payload-hash.ts            # 批次载荷 SHA-256 规范化哈希
+    errors/
+      stale-chain-head.exception.ts   # STALE_CHAIN_HEAD (409)
+      batch-id-conflict.exception.ts  # BATCH_ID_CONFLICT (409)
   prisma/
     prisma.module.ts
     prisma.service.ts          # Prisma Client 封装
@@ -293,17 +332,18 @@ src/
     dto/
   observation/
     observation.controller.ts
-    observation.service.ts     # 批量写入/查询业务逻辑
-    observation.repository.ts  # 校正链、FOR UPDATE、DISTINCT ON 等 SQL
+    observation.service.ts     # 批量写入/查询/乐观并发/batchId 幂等
+    observation.repository.ts  # 校正链、FOR UPDATE、咨询锁、DISTINCT ON 等 SQL
     dto/
   app.module.ts
   main.ts                      # 启动、校验管道、Swagger、body 限制
 prisma/
   schema.prisma
   migrations/
-  seed.ts
+  seed.ts                      # station-cd-17 + o-001..o-005 + batch-20260801-003
 test/
   hydrometric.e2e-spec.ts
+  concurrency.e2e-spec.ts
   stress.e2e-spec.ts
   test-utils.ts
 ```

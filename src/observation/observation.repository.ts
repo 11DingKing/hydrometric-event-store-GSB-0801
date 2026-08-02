@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { Observation, Prisma } from '@prisma/client';
+import { BatchRequest, Observation, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 
 export type DbClient = Prisma.TransactionClient | PrismaService;
@@ -45,6 +45,22 @@ export class ObservationRepository {
     isolationLevel: Prisma.TransactionIsolationLevel = Prisma.TransactionIsolationLevel.ReadCommitted,
   ): Promise<T> {
     return this.prisma.$transaction(fn, { isolationLevel });
+  }
+
+  /**
+   * Acquire a transaction-scoped PostgreSQL advisory lock derived from a
+   * stationId + batchId. Serializes concurrent requests carrying the same
+   * idempotency key so only one of them performs the ingest; the others wait
+   * and then replay the stored result. The lock is released automatically at
+   * transaction commit/rollback.
+   */
+  async acquireBatchLock(
+    client: DbClient,
+    stationId: string,
+    batchId: string,
+  ): Promise<void> {
+    // hashtextextended produces a stable int8; use a fixed salt for this app.
+    await client.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${stationId} || ':' || ${batchId}, 0))`;
   }
 
   async findManyByObsIds(
@@ -242,5 +258,32 @@ export class ObservationRepository {
       LIMIT 1
     `;
     return rows[0] ?? null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Batch request idempotency records
+  // ---------------------------------------------------------------------------
+
+  async findBatchRequest(
+    client: DbClient,
+    stationId: string,
+    batchId: string,
+  ): Promise<BatchRequest | null> {
+    return client.batchRequest.findUnique({
+      where: { stationId_batchId: { stationId, batchId } },
+    });
+  }
+
+  async createBatchRequest(
+    client: DbClient,
+    data: {
+      batchId: string;
+      stationId: string;
+      payloadHash: string;
+      itemCount: number;
+      result: Prisma.InputJsonValue;
+    },
+  ): Promise<BatchRequest> {
+    return client.batchRequest.create({ data });
   }
 }

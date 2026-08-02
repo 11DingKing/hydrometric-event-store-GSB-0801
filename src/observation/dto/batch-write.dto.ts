@@ -61,9 +61,29 @@ export class ObservationInputDto {
   @IsString()
   @Length(1, 128)
   correctsObsId?: string;
+
+  @ApiPropertyOptional({
+    example: 'o-003',
+    description:
+      'Optimistic-concurrency guard. When correcting, the request only succeeds if the current chain head has this obsId. If another correction advanced the chain first, the server rejects the batch with STALE_CHAIN_HEAD and returns the current head.',
+  })
+  @IsOptional()
+  @IsString()
+  @Length(1, 128)
+  expectedHeadObservationId?: string;
 }
 
 export class BatchWriteDto {
+  @ApiPropertyOptional({
+    example: 'batch-20260801-003',
+    description:
+      'Client-supplied idempotency key for the whole batch. A replay with the same batchId and identical payload returns the original result; a different payload with the same batchId is rejected as a token conflict.',
+  })
+  @IsOptional()
+  @IsString()
+  @Length(1, 128)
+  batchId?: string;
+
   @ApiProperty({ type: [ObservationInputDto], description: 'Observations to ingest (all-or-nothing)' })
   @IsArray()
   @ArrayMinSize(1)
