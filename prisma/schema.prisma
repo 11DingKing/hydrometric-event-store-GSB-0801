@@ -1,0 +1,91 @@
+// Prisma schema for the hydrometric (water/rain) time-series event store.
+//
+// Design invariants enforced here at the database level:
+//   * Observations are append-only. There is no UPDATE path that mutates
+//     value/unit/collectedAt/receivedAt — a "correction" is always a NEW row.
+//   * (stationId, observationId) is unique -> the client-supplied observation
+//     id is the idempotency key. Re-sending the same id is a no-op duplicate.
+//   * (stationId, correctsObservationId) is unique -> a given version can be
+//     superseded by AT MOST ONE correction. This makes the correction chain a
+//     single deterministic line and makes forks impossible even under
+//     concurrent writers (the second writer hits this constraint).
+//   * `seq` is a monotonic bigserial used for stable keyset pagination so that
+//     time-window paging during live ingest never drops or duplicates rows.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum MeasurementType {
+  RAINFALL
+  WATER_LEVEL
+}
+
+model Station {
+  id           String        @id
+  name         String
+  latitude     Float?
+  longitude    Float?
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+  observations Observation[]
+
+  @@map("stations")
+}
+
+model Observation {
+  // Monotonic ordering key for keyset pagination (append-only).
+  seq       BigInt   @id @default(autoincrement())
+
+  // ---- Fixed, mandatory business fields ----
+  observationId String          // client-supplied id, e.g. "o-001"
+  stationId     String
+  collectedAt   DateTime        // when the sensor sampled the value
+  receivedAt    DateTime        // when the server ingested the value
+  value         Decimal         @db.Decimal(20, 6)
+  unit          String
+  measurementType MeasurementType
+
+  // ---- Correction-chain fields ----
+  // The observationId of the version this row corrects (null for originals).
+  correctsObservationId String?
+  // The observationId that supersedes this row (null => current valid tip).
+  supersededBy          String?
+
+  // Resume / breakpoint token carried by the ingest transport.
+  resumeToken String?
+
+  createdAt DateTime @default(now())
+
+  station Station @relation(fields: [stationId], references: [id], onDelete: Cascade)
+
+  // Idempotency: an observation id is unique within a station.
+  @@unique([stationId, observationId], name: "station_observation")
+  // Single deterministic chain: a version may be corrected only once.
+  @@unique([stationId, correctsObservationId], name: "station_corrects")
+
+  @@index([stationId, collectedAt, seq])
+  @@index([stationId, supersededBy, collectedAt, seq])
+  @@map("observations")
+}
+
+// Batch-level idempotency ledger. The client-supplied batchId is unique; a
+// re-send with the same payload hash replays the stored result, while the same
+// batchId with a different payload hash is a token conflict.
+model IngestBatch {
+  batchId     String   @id
+  stationId   String
+  payloadHash String
+  // Serialized IngestBatchResult of the first successful processing. Null while
+  // the owning request is still processing (claim placeholder).
+  result      Json?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("ingest_batches")
+}
