@@ -1,0 +1,86 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum ObservationType {
+  RAINFALL
+  WATER_LEVEL
+}
+
+// 站点
+model Station {
+  id            String                 @id
+  name          String
+  createdAt     DateTime               @default(now()) @map("created_at") @db.Timestamptz(3)
+  observations  Observation[]
+  chainHeads    ObservationChainHead[]
+  ingestBatches IngestBatch[]
+
+  @@map("stations")
+}
+
+// 原始观测：只追加、不可覆盖（immutable append-only）
+model Observation {
+  seq                      BigInt          @id @default(autoincrement()) // 服务端单调摄入序号
+  stationId                String          @map("station_id")
+  observationId            String          @map("observation_id") // 客户端观测 ID（幂等键）
+  chainRootObservationId   String          @map("chain_root_observation_id") // 校正链根（链上首条的 observationId）
+  type                     ObservationType
+  value                    Decimal         @db.Decimal(14, 4)
+  unit                     String
+  collectedAt              DateTime        @map("collected_at") @db.Timestamptz(3) // 采集时间
+  receivedAt               DateTime        @map("received_at") @db.Timestamptz(3) // 接收时间（与采集时间彼此独立）
+  supersedesObservationId  String?         @map("supersedes_observation_id") // 更正：指向链上前一版本
+  batchId                  String?         @map("batch_id") // 批次断点 token（追溯用）
+  ingestedAt               DateTime        @default(now()) @map("ingested_at") @db.Timestamptz(3)
+  station                  Station         @relation(fields: [stationId], references: [id], onDelete: Restrict)
+
+  @@unique([stationId, observationId], name: "observation_id_unique", map: "observation_id_unique")
+  // 同一条观测最多被一个后继版本直接更正 → 结构上保证单链不分叉
+  @@unique([stationId, supersedesObservationId], name: "supersedes_unique", map: "supersedes_unique")
+  @@index([stationId, collectedAt, seq], name: "observations_window_idx")
+  @@index([stationId, chainRootObservationId], name: "observations_chain_idx")
+  @@map("observations")
+}
+
+// 每条校正链的“当前有效版本”投影（派生数据，可重建；原始数据在 observations）
+model ObservationChainHead {
+  stationId              String          @map("station_id")
+  chainRootObservationId String          @map("chain_root_observation_id")
+  headObservationSeq     BigInt          @map("head_observation_seq")
+  headObservationId      String          @map("head_observation_id")
+  type                   ObservationType
+  value                  Decimal         @db.Decimal(14, 4)
+  unit                   String
+  collectedAt            DateTime        @map("collected_at") @db.Timestamptz(3)
+  receivedAt             DateTime        @map("received_at") @db.Timestamptz(3)
+  supersedesObservationId String?        @map("supersedes_observation_id")
+  versionCount           Int             @map("version_count")
+  updatedAt              DateTime        @map("updated_at") @db.Timestamptz(3)
+  station                Station         @relation(fields: [stationId], references: [id], onDelete: Restrict)
+
+  @@id([stationId, chainRootObservationId])
+  @@index([stationId, collectedAt, headObservationSeq], name: "chain_heads_window_idx")
+  @@index([stationId, type, collectedAt(sort: Desc), headObservationSeq(sort: Desc)], name: "chain_heads_current_idx")
+  @@map("observation_chain_heads")
+}
+
+// 批次断点 token 登记：同一 (stationId, batchId) 只登记一次。
+// 同载荷重投 → 回放存储的逐条结果；异载荷 → token 冲突（409）。
+model IngestBatch {
+  stationId   String   @map("station_id")
+  batchId     String   @map("batch_id")
+  itemCount   Int      @map("item_count")
+  requestHash String   @map("request_hash") // 批次载荷的 sha256（规范化后）
+  results     Json // 首次处理的逐条结果（回放用）
+  acceptedAt  DateTime @default(now()) @map("accepted_at") @db.Timestamptz(3)
+  station     Station  @relation(fields: [stationId], references: [id], onDelete: Restrict)
+
+  @@id([stationId, batchId])
+  @@map("ingest_batches")
+}

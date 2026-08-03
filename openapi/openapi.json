@@ -1,0 +1,974 @@
+{
+  "openapi": "3.0.0",
+  "paths": {
+    "/stations": {
+      "post": {
+        "operationId": "StationsController_create",
+        "summary": "创建站点",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateStationDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StationDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "站点已存在"
+          }
+        },
+        "tags": [
+          "stations"
+        ]
+      },
+      "get": {
+        "operationId": "StationsController_findAll",
+        "summary": "站点列表",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/StationDto"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "stations"
+        ]
+      }
+    },
+    "/stations/{stationId}": {
+      "get": {
+        "operationId": "StationsController_findOne",
+        "summary": "站点详情",
+        "parameters": [
+          {
+            "name": "stationId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StationDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "站点不存在"
+          }
+        },
+        "tags": [
+          "stations"
+        ]
+      }
+    },
+    "/stations/{stationId}/ingest": {
+      "post": {
+        "operationId": "ObservationsController_ingest",
+        "summary": "批量写入观测（补传）",
+        "description": "逐条独立事务（非整批原子）：每条按 observationId 幂等去重；断链引用、载荷冲突等仅使该条 rejected。更正可携带 expectedHeadObservationId 做乐观并发：链头已推进时该条返回 STALE_CHAIN_HEAD 及当前链头。batchId 为断点 token：同载荷重投回放首次结果，异载荷返回 409 BATCH_TOKEN_CONFLICT。",
+        "parameters": [
+          {
+            "name": "stationId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IngestBatchDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestBatchResponseDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "站点不存在"
+          },
+          "409": {
+            "description": "BATCH_TOKEN_CONFLICT：同一 batchId 携带不同载荷"
+          }
+        },
+        "tags": [
+          "observations"
+        ]
+      }
+    },
+    "/stations/{stationId}/observations": {
+      "get": {
+        "operationId": "ObservationsController_queryWindow",
+        "summary": "时间窗查询（keyset 断点分页）",
+        "description": "按采集时间 collectedAt 的半开区间 [from, to)。默认 view=effective 仅返回每条链的最新有效版本；view=all 返回完整历史。使用 nextCursor 作为断点 token 翻页，持续写入下不漏项、不重复。",
+        "parameters": [
+          {
+            "name": "stationId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "required": false,
+            "in": "query",
+            "description": "窗口下界（含），按采集时间 collectedAt",
+            "schema": {
+              "example": "2026-08-01T00:00:00.000Z",
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "required": false,
+            "in": "query",
+            "description": "窗口上界（不含）",
+            "schema": {
+              "example": "2026-08-02T00:00:00.000Z",
+              "type": "string"
+            }
+          },
+          {
+            "name": "type",
+            "required": false,
+            "in": "query",
+            "description": "按观测类型过滤",
+            "schema": {
+              "enum": [
+                "rainfall",
+                "water_level"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "name": "view",
+            "required": false,
+            "in": "query",
+            "description": "effective=默认，仅最新有效版本；all=完整历史（含被更正的旧版本）",
+            "schema": {
+              "default": "effective",
+              "enum": [
+                "effective",
+                "all"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "maximum": 1000,
+              "default": 100,
+              "type": "number"
+            }
+          },
+          {
+            "name": "cursor",
+            "required": false,
+            "in": "query",
+            "description": "上一页返回的 nextCursor（keyset 断点 token）",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WindowResponseDto"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "observations"
+        ]
+      }
+    },
+    "/stations/{stationId}/observations/{observationId}": {
+      "get": {
+        "operationId": "ObservationsController_getEffective",
+        "summary": "某逻辑观测（校正链）的当前有效版本",
+        "parameters": [
+          {
+            "name": "stationId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "observationId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EffectiveObservationDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "观测不存在"
+          }
+        },
+        "tags": [
+          "observations"
+        ]
+      }
+    },
+    "/stations/{stationId}/observations/{observationId}/history": {
+      "get": {
+        "operationId": "ObservationsController_getHistory",
+        "summary": "完整校正链历史（含被更正的旧版本）",
+        "parameters": [
+          {
+            "name": "stationId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "observationId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChainHistoryDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "观测不存在"
+          }
+        },
+        "tags": [
+          "observations"
+        ]
+      }
+    },
+    "/stations/{stationId}/current": {
+      "get": {
+        "operationId": "ObservationsController_getCurrent",
+        "summary": "站点当前值",
+        "description": "每个观测类型的最新有效版本（按 collectedAt 最新）；可用 ?type= 过滤单个类型。",
+        "parameters": [
+          {
+            "name": "stationId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "type",
+            "required": true,
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CurrentResponseDto"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "observations"
+        ]
+      }
+    },
+    "/stations/{stationId}/aggregates/{aggregateId}": {
+      "get": {
+        "operationId": "AggregatesController_getAggregate",
+        "summary": "命名聚合查询（aggregate-0801-01：按采集时间累计雨量）",
+        "description": "累计值只使用各链有效版本（链头投影）的单语句快照：被更正版本、重复/重放批次不参与累计；迟到数据按采集时间进入累计序列，不会被跳过。",
+        "parameters": [
+          {
+            "name": "stationId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "aggregateId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "required": false,
+            "in": "query",
+            "description": "窗口下界（含），按采集时间 collectedAt",
+            "schema": {
+              "example": "2026-08-01T00:00:00.000Z",
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "required": false,
+            "in": "query",
+            "description": "窗口上界（不含）",
+            "schema": {
+              "example": "2026-08-02T00:00:00.000Z",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CumulativeRainfallResponseDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "站点不存在或 aggregateId 未注册（AGGREGATE_NOT_FOUND）"
+          }
+        },
+        "tags": [
+          "aggregates"
+        ]
+      }
+    }
+  },
+  "info": {
+    "title": "Hydrometric Event Store",
+    "description": "水雨情时序事件服务。面向雨量站/水位站不稳定网络下的批量补传场景：\n\n- 原始观测只追加、不可覆盖；更正形成指向前一版本的校正链\n- 查询默认返回最新有效版本，可展开完整历史\n- 批量写入为逐条独立事务（非整批原子），按 observationId 幂等，断点 token（batchId）支持安全重试\n- 时间窗查询使用 (collectedAt, seq) keyset 断点分页，持续写入下不漏项、不重复",
+    "version": "1.0.0",
+    "contact": {}
+  },
+  "tags": [],
+  "servers": [],
+  "components": {
+    "schemas": {
+      "CreateStationDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "station-cd-17",
+            "description": "站点 ID（小写字母/数字/连字符）"
+          },
+          "name": {
+            "type": "string",
+            "example": "成都 17 号水文站"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ]
+      },
+      "StationDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "station-cd-17"
+          },
+          "name": {
+            "type": "string",
+            "example": "成都 17 号水文站"
+          },
+          "createdAt": {
+            "type": "string",
+            "example": "2026-08-01T00:00:00.000Z"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "createdAt"
+        ]
+      },
+      "IngestObservationItemDto": {
+        "type": "object",
+        "properties": {
+          "observationId": {
+            "type": "string",
+            "example": "o-001",
+            "description": "客户端观测 ID（站内幂等键）"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "rainfall",
+              "water_level"
+            ],
+            "example": "rainfall"
+          },
+          "value": {
+            "type": "number",
+            "example": 21.4,
+            "description": "观测值"
+          },
+          "unit": {
+            "type": "string",
+            "example": "mm",
+            "enum": [
+              "mm",
+              "m"
+            ],
+            "description": "单位：雨量 mm，水位 m"
+          },
+          "collectedAt": {
+            "type": "string",
+            "example": "2026-08-01T08:00:00.000Z",
+            "description": "采集时间（ISO-8601）"
+          },
+          "receivedAt": {
+            "type": "string",
+            "example": "2026-08-01T08:05:23.000Z",
+            "description": "接收时间（ISO-8601，与采集时间彼此独立）"
+          },
+          "supersedesObservationId": {
+            "type": "string",
+            "example": "o-002",
+            "description": "更正：指向被更正观测的 observationId。未携带 expectedHeadObservationId 时，服务端会将本次更正线性化到该链当前链头之后"
+          },
+          "expectedHeadObservationId": {
+            "type": "string",
+            "example": "o-003",
+            "description": "乐观并发：声明客户端看到的链头。仅当写入时链头仍等于该值，更正才推进链头；否则该条返回 STALE_CHAIN_HEAD 并附上当前链头（需以当前链头为 expectedHead 重试）。必须与 supersedesObservationId 一起使用"
+          }
+        },
+        "required": [
+          "observationId",
+          "type",
+          "value",
+          "unit",
+          "collectedAt",
+          "receivedAt"
+        ]
+      },
+      "IngestBatchDto": {
+        "type": "object",
+        "properties": {
+          "batchId": {
+            "type": "string",
+            "example": "batch-20260801-001",
+            "description": "断点 token：客户端批次标识。同一 token + 相同载荷重投 → 回放首次逐条结果（replay=true）；同一 token + 不同载荷 → 409 BATCH_TOKEN_CONFLICT"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IngestObservationItemDto"
+            }
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "IngestCountsDto": {
+        "type": "object",
+        "properties": {
+          "created": {
+            "type": "number"
+          },
+          "corrected": {
+            "type": "number"
+          },
+          "duplicate": {
+            "type": "number"
+          },
+          "rejected": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "created",
+          "corrected",
+          "duplicate",
+          "rejected"
+        ]
+      },
+      "ObservationVersionDto": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "string",
+            "example": "42",
+            "description": "服务端单调摄入序号"
+          },
+          "observationId": {
+            "type": "string",
+            "example": "o-003"
+          },
+          "chainRootObservationId": {
+            "type": "string",
+            "example": "o-002",
+            "description": "校正链根（链上首条观测的 observationId）"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "RAINFALL",
+              "WATER_LEVEL"
+            ],
+            "example": "WATER_LEVEL"
+          },
+          "value": {
+            "type": "number",
+            "example": 4.79
+          },
+          "unit": {
+            "type": "string",
+            "example": "m"
+          },
+          "collectedAt": {
+            "type": "string",
+            "example": "2026-08-01T08:00:00.000Z"
+          },
+          "receivedAt": {
+            "type": "string",
+            "example": "2026-08-01T08:05:23.000Z"
+          },
+          "supersedesObservationId": {
+            "type": "object",
+            "nullable": true,
+            "example": "o-002",
+            "description": "本版本直接更正的前一版本；null 表示链根"
+          }
+        },
+        "required": [
+          "seq",
+          "observationId",
+          "chainRootObservationId",
+          "type",
+          "value",
+          "unit",
+          "collectedAt",
+          "receivedAt",
+          "supersedesObservationId"
+        ]
+      },
+      "IngestItemResultDto": {
+        "type": "object",
+        "properties": {
+          "observationId": {
+            "type": "string",
+            "example": "o-003"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "created",
+              "corrected",
+              "duplicate",
+              "rejected"
+            ],
+            "example": "corrected",
+            "description": "created=新链；corrected=更正入链；duplicate=幂等重放（未产生新数据）；rejected=逐条拒绝（不影响批次其他条目）"
+          },
+          "code": {
+            "type": "object",
+            "nullable": true,
+            "example": "BROKEN_CHAIN_REFERENCE"
+          },
+          "message": {
+            "type": "object",
+            "nullable": true
+          },
+          "currentHeadObservationId": {
+            "type": "object",
+            "nullable": true,
+            "example": "o-005",
+            "description": "仅 STALE_CHAIN_HEAD 时返回：写入时刻的当前链头，作为重试时的 expectedHeadObservationId"
+          },
+          "record": {
+            "nullable": true,
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ObservationVersionDto"
+              }
+            ]
+          }
+        },
+        "required": [
+          "observationId",
+          "status"
+        ]
+      },
+      "IngestBatchResponseDto": {
+        "type": "object",
+        "properties": {
+          "stationId": {
+            "type": "string",
+            "example": "station-cd-17"
+          },
+          "batchId": {
+            "type": "object",
+            "nullable": true,
+            "example": "batch-20260801-001"
+          },
+          "replay": {
+            "type": "boolean",
+            "example": false,
+            "description": "断点 token 是否已被登记过（即本次为重试）"
+          },
+          "processed": {
+            "type": "number",
+            "example": 3
+          },
+          "counts": {
+            "$ref": "#/components/schemas/IngestCountsDto"
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IngestItemResultDto"
+            }
+          }
+        },
+        "required": [
+          "stationId",
+          "batchId",
+          "replay",
+          "processed",
+          "counts",
+          "results"
+        ]
+      },
+      "WindowResponseDto": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "type": "string",
+            "enum": [
+              "effective",
+              "all"
+            ]
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ObservationVersionDto"
+            }
+          },
+          "nextCursor": {
+            "type": "object",
+            "nullable": true,
+            "description": "下一页断点 token；null 表示已到末页"
+          }
+        },
+        "required": [
+          "view",
+          "items",
+          "nextCursor"
+        ]
+      },
+      "EffectiveObservationDto": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "string",
+            "example": "42",
+            "description": "服务端单调摄入序号"
+          },
+          "observationId": {
+            "type": "string",
+            "example": "o-003"
+          },
+          "chainRootObservationId": {
+            "type": "string",
+            "example": "o-002",
+            "description": "校正链根（链上首条观测的 observationId）"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "RAINFALL",
+              "WATER_LEVEL"
+            ],
+            "example": "WATER_LEVEL"
+          },
+          "value": {
+            "type": "number",
+            "example": 4.79
+          },
+          "unit": {
+            "type": "string",
+            "example": "m"
+          },
+          "collectedAt": {
+            "type": "string",
+            "example": "2026-08-01T08:00:00.000Z"
+          },
+          "receivedAt": {
+            "type": "string",
+            "example": "2026-08-01T08:05:23.000Z"
+          },
+          "supersedesObservationId": {
+            "type": "object",
+            "nullable": true,
+            "example": "o-002",
+            "description": "本版本直接更正的前一版本；null 表示链根"
+          },
+          "versionCount": {
+            "type": "number",
+            "example": 2,
+            "description": "该链当前版本数"
+          }
+        },
+        "required": [
+          "seq",
+          "observationId",
+          "chainRootObservationId",
+          "type",
+          "value",
+          "unit",
+          "collectedAt",
+          "receivedAt",
+          "supersedesObservationId",
+          "versionCount"
+        ]
+      },
+      "ChainHistoryDto": {
+        "type": "object",
+        "properties": {
+          "stationId": {
+            "type": "string",
+            "example": "station-cd-17"
+          },
+          "chainRootObservationId": {
+            "type": "string",
+            "example": "o-002"
+          },
+          "currentObservationId": {
+            "type": "string",
+            "example": "o-003",
+            "description": "当前有效版本的 observationId"
+          },
+          "versionCount": {
+            "type": "number",
+            "example": 2
+          },
+          "versions": {
+            "description": "完整校正链，按摄入顺序（即链序）升序",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ObservationVersionDto"
+            }
+          }
+        },
+        "required": [
+          "stationId",
+          "chainRootObservationId",
+          "currentObservationId",
+          "versionCount",
+          "versions"
+        ]
+      },
+      "CurrentResponseDto": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "description": "每个观测类型的当前有效值（按采集时间最新）",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EffectiveObservationDto"
+            }
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "AggregatePointDto": {
+        "type": "object",
+        "properties": {
+          "collectedAt": {
+            "type": "string",
+            "example": "2026-08-01T07:50:00.000Z"
+          },
+          "observationId": {
+            "type": "string",
+            "example": "o-004",
+            "description": "该累计点对应的有效版本（链头）"
+          },
+          "value": {
+            "type": "number",
+            "example": 3.6,
+            "description": "本点雨量（mm）"
+          },
+          "cumulative": {
+            "type": "number",
+            "example": 3.6,
+            "description": "截至本点的累计雨量（mm，按采集时间升序累加）"
+          }
+        },
+        "required": [
+          "collectedAt",
+          "observationId",
+          "value",
+          "cumulative"
+        ]
+      },
+      "CumulativeRainfallResponseDto": {
+        "type": "object",
+        "properties": {
+          "aggregateId": {
+            "type": "string",
+            "example": "aggregate-0801-01"
+          },
+          "stationId": {
+            "type": "string",
+            "example": "station-cd-17"
+          },
+          "kind": {
+            "type": "string",
+            "example": "cumulative_rainfall"
+          },
+          "unit": {
+            "type": "string",
+            "example": "mm"
+          },
+          "from": {
+            "type": "object",
+            "nullable": true
+          },
+          "to": {
+            "type": "object",
+            "nullable": true
+          },
+          "source": {
+            "type": "string",
+            "example": "effective",
+            "description": "数据来源：仅各链有效版本（链头投影）。被更正的旧版本、重复/重放写入均不参与累计"
+          },
+          "total": {
+            "type": "number",
+            "example": 25,
+            "description": "窗口内累计雨量（mm）"
+          },
+          "pointCount": {
+            "type": "number",
+            "example": 2
+          },
+          "points": {
+            "description": "按采集时间升序的累计序列",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AggregatePointDto"
+            }
+          },
+          "generatedAt": {
+            "type": "string",
+            "example": "2026-08-01T09:30:00.000Z",
+            "description": "本次计算的服务端时间（单次语句级快照）"
+          }
+        },
+        "required": [
+          "aggregateId",
+          "stationId",
+          "kind",
+          "unit",
+          "from",
+          "to",
+          "source",
+          "total",
+          "pointCount",
+          "points",
+          "generatedAt"
+        ]
+      }
+    }
+  }
+}
