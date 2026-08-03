@@ -1,4 +1,4 @@
-import { PrismaClient, StationType } from '@prisma/client';
+import { Prisma, PrismaClient, StationType } from '@prisma/client';
 import { hashPayload } from '../src/common/payload-hash';
 
 const prisma = new PrismaClient();
@@ -139,6 +139,93 @@ async function main(): Promise<void> {
       },
     });
   }
+
+  // Record batch idempotency markers. Each hash uses the same canonicalization
+  // as the runtime so an identical replay through the API returns the stored
+  // result instead of inserting duplicates.
+  async function recordBatch(
+    batchId: string,
+    payload: Parameters<typeof hashPayload>[0],
+    result: Record<string, unknown>,
+  ): Promise<void> {
+    const exists = await prisma.batchRequest.findUnique({
+      where: { stationId_batchId: { stationId, batchId } },
+    });
+    if (!exists) {
+      await prisma.batchRequest.create({
+        data: {
+          batchId,
+          stationId,
+          payloadHash: hashPayload(payload),
+          itemCount: payload.length,
+          result: result as Prisma.InputJsonValue,
+        },
+      });
+    }
+  }
+
+  // batch-20260801-001: original o-001 (rain) and o-002 (water level).
+  await recordBatch(
+    'batch-20260801-001',
+    [
+      {
+        obsId: 'o-001',
+        value: 21.4,
+        unit: 'mm',
+        collectedAt: '2026-08-01T10:00:00.000Z',
+        receivedAt: '2026-08-01T10:05:00.000Z',
+        breakpointToken: 'bp-batch1-001',
+      },
+      {
+        obsId: 'o-002',
+        value: 4.82,
+        unit: 'm',
+        collectedAt: '2026-08-01T10:00:00.000Z',
+        receivedAt: '2026-08-01T10:05:00.000Z',
+        breakpointToken: 'bp-batch1-002',
+      },
+    ],
+    {
+      inserted: 2,
+      duplicatesSkipped: 0,
+      correctionsAppended: 0,
+      insertedObsIds: ['o-001', 'o-002'],
+      duplicateObsIds: [],
+    },
+  );
+
+  // batch-20260801-002: retransmitted duplicate o-001 (skipped) plus the
+  // correction o-003 that fixes o-002 to 4.79 m. Replaying this batch is the
+  // scenario requested for idempotency testing.
+  await recordBatch(
+    'batch-20260801-002',
+    [
+      {
+        obsId: 'o-001',
+        value: 21.4,
+        unit: 'mm',
+        collectedAt: '2026-08-01T10:00:00.000Z',
+        receivedAt: '2026-08-01T10:05:00.000Z',
+        breakpointToken: 'bp-batch1-001',
+      },
+      {
+        obsId: 'o-003',
+        value: 4.79,
+        unit: 'm',
+        collectedAt: '2026-08-01T10:00:00.000Z',
+        receivedAt: '2026-08-01T11:30:00.000Z',
+        breakpointToken: 'bp-batch2-003',
+        correctsObsId: 'o-002',
+      },
+    ],
+    {
+      inserted: 1,
+      duplicatesSkipped: 1,
+      correctionsAppended: 1,
+      insertedObsIds: ['o-003'],
+      duplicateObsIds: ['o-001'],
+    },
+  );
 
   // Record the batch idempotency marker for batch-20260801-003. The payload
   // hash is computed with the same canonicalization used at runtime so that an

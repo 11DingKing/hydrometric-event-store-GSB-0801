@@ -15,6 +15,7 @@ import {
   BatchWriteResultDto,
   ObservationDto,
   PaginatedObservationsDto,
+  RainfallAggregateDto,
 } from './dto/observation-response.dto';
 import {
   DbClient,
@@ -208,6 +209,11 @@ export class ObservationService {
         }
       }
 
+      // The correction is always appended AFTER the current head, and
+      // correctsId points backward at that already-committed head with a
+      // strictly increasing version. Because a new row cannot point at a row
+      // inserted later, no correction cycle is structurally possible; a
+      // stale expectedHeadObservationId is rejected above before append.
       const created = await this.repository.insertCorrection(tx, {
         ...correction,
         correctsId: head.id,
@@ -323,6 +329,33 @@ export class ObservationService {
       throw new NotFoundException(`Observation '${obsId}' not found`);
     }
     return this.serializeChain(chain);
+  }
+
+  async aggregateRainfall(
+    stationId: string,
+    params: { aggregateId: string; from?: Date; to?: Date },
+  ): Promise<RainfallAggregateDto> {
+    if (!(await this.stationRepository.exists(stationId))) {
+      throw new NotFoundException(`Station '${stationId}' not found`);
+    }
+    return this.repository.runInTransaction(async (tx) => {
+      const { total, count, items } = await this.repository.sumRainfallHeads(
+        tx,
+        stationId,
+        params.from,
+        params.to,
+      );
+      return {
+        aggregateId: params.aggregateId,
+        stationId,
+        total,
+        count,
+        from: params.from?.toISOString(),
+        to: params.to?.toISOString(),
+        items: items.map((i) => this.serializeHead(i)),
+        snapshotAt: new Date().toISOString(),
+      } satisfies RainfallAggregateDto;
+    }, Prisma.TransactionIsolationLevel.RepeatableRead);
   }
 
   // ---------------------------------------------------------------------------

@@ -286,4 +286,55 @@ export class ObservationRepository {
   ): Promise<BatchRequest> {
     return client.batchRequest.create({ data });
   }
+
+  // ---------------------------------------------------------------------------
+  // Aggregation
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Sum the latest valid version of every RAINFALL chain whose ORIGINAL
+   * (root) collection time falls within [from, to]. Corrections never change
+   * the window membership (the root's collectedAt is used), and each chain
+   * contributes exactly once via DISTINCT ON, so duplicates/superseded
+   * versions are never counted twice. Returns the total plus the contributing
+   * heads ordered by original collection time.
+   */
+  async sumRainfallHeads(
+    client: DbClient,
+    stationId: string,
+    from: Date | undefined,
+    to: Date | undefined,
+  ): Promise<{ total: number; count: number; items: HeadObservationRow[] }> {
+    const conditions: Prisma.Sql[] = [
+      Prisma.sql`h."stationId" = ${stationId}`,
+      Prisma.sql`h.unit = 'mm'`,
+    ];
+    if (from) conditions.push(Prisma.sql`orig.collected_at >= ${from}`);
+    if (to) conditions.push(Prisma.sql`orig.collected_at <= ${to}`);
+    const whereClause = Prisma.sql`WHERE ${Prisma.join(conditions, ' AND ')}`;
+
+    const rows = await client.$queryRaw<HeadObservationRow[]>`
+      WITH latest AS (
+        SELECT DISTINCT ON (o.root_id)
+          o.id, o.obs_id AS "obsId", o.station_id AS "stationId",
+          o.collected_at AS "collectedAt", o.received_at AS "receivedAt",
+          o.value, o.unit, o.breakpoint_token AS "breakpointToken",
+          o.corrects_id AS "correctsId", o.root_id AS "rootId",
+          o.version, o.created_at AS "createdAt"
+        FROM observations o
+        WHERE o.station_id = ${stationId} AND o.unit = 'mm'
+        ORDER BY o.root_id, o.version DESC
+      )
+      SELECT h.id, h."obsId", h."stationId", h."collectedAt", h."receivedAt",
+             h.value, h.unit, h."breakpointToken", h."correctsId", h."rootId",
+             h.version, h."createdAt"
+      FROM latest h
+      JOIN observations orig ON orig.id = h."rootId"
+      ${whereClause}
+      ORDER BY orig.collected_at ASC, h.id ASC
+    `;
+
+    const total = Math.round(rows.reduce((sum, r) => sum + Number(r.value), 0) * 10000) / 10000;
+    return { total, count: rows.length, items: rows };
+  }
 }

@@ -17,11 +17,13 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import { BatchWriteDto } from './dto/batch-write.dto';
+import { AggregateRainfallQueryDto } from './dto/aggregate-query.dto';
 import { ListObservationsQueryDto } from './dto/list-observations.dto';
 import {
   BatchWriteResultDto,
   ObservationDto,
   PaginatedObservationsDto,
+  RainfallAggregateDto,
 } from './dto/observation-response.dto';
 import { ObservationService } from './observation.service';
 
@@ -81,6 +83,25 @@ export class ObservationController {
       throw new NotFoundException('No observations found for station');
     }
     return value;
+  }
+
+  @Get('aggregate/rainfall')
+  @ApiOperation({
+    summary: 'Cumulative rainfall over a collection-time window (latest valid versions only)',
+    description:
+      'Sums the latest valid version of every rainfall chain whose ORIGINAL collectedAt falls within [from, to]. Water-level observations and superseded versions are excluded; corrections do not change window membership. The aggregateId query parameter is echoed back for correlation.',
+  })
+  @ApiResponse({ status: 200, type: RainfallAggregateDto })
+  @ApiResponse({ status: 404, description: 'Station not found' })
+  aggregate(
+    @Param('stationId') stationId: string,
+    @Query() query: AggregateRainfallQueryDto,
+  ): Promise<RainfallAggregateDto> {
+    return this.service.aggregateRainfall(stationId, {
+      aggregateId: query.aggregateId ?? 'aggregate',
+      from: query.from ? new Date(query.from) : undefined,
+      to: query.to ? new Date(query.to) : undefined,
+    });
   }
 
   @Get(':obsId/history')

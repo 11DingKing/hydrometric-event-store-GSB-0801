@@ -76,3 +76,35 @@ export class PaginatedObservationsDto {
   @ApiProperty({ description: 'Server-side snapshot the page was read from (ISO timestamp)' })
   snapshotAt!: string;
 }
+
+export class RainfallAggregateDto {
+  @ApiProperty({
+    example: 'aggregate-0801-01',
+    description: 'Client-supplied aggregate query id echoed back for correlation/idempotency',
+  })
+  aggregateId!: string;
+
+  @ApiProperty({ example: 'station-cd-17' })
+  stationId!: string;
+
+  @ApiProperty({ example: 27.6, description: 'Total rainfall (mm) over the window, using latest valid versions only' })
+  total!: number;
+
+  @ApiProperty({ example: 2, description: 'Number of rainfall chains contributing to the total' })
+  count!: number;
+
+  @ApiPropertyOptional({ example: '2026-08-01T00:00:00.000Z' })
+  from?: string;
+
+  @ApiPropertyOptional({ example: '2026-08-02T00:00:00.000Z' })
+  to?: string;
+
+  @ApiProperty({
+    type: [ObservationDto],
+    description: 'The latest-valid-version heads that contributed to the total, ordered by original collection time',
+  })
+  items!: ObservationDto[];
+
+  @ApiProperty({ description: 'Server-side snapshot the aggregate was read from (ISO timestamp)' })
+  snapshotAt!: string;
+}
